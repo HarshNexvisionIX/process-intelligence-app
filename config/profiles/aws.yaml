@@ -20,6 +20,9 @@ ai:
     nc_readout: [vllm_private]
     nc_process_map: [vllm_private]
     nc_stage_explain: [vllm_private]
+    nc_discover_steps: [vllm_private]
+    nc_design_process: [vllm_private]
+    nc_classify_patterns: [vllm_private]
 storage:
   data_dir: /data
   s3_backup: false

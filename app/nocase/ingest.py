@@ -37,8 +37,13 @@ def _text(src: str) -> str:
 
 
 def _match(col: str, values: list) -> str:
-    """SQL: the column's value is one of `values` (as text, or as a number for numeric values: 1 = 1.0)."""
+    """SQL: the column's value is one of `values` (as text, or as a number for numeric values: 1 = 1.0). An empty
+    value ("") in `values` also matches empty and missing cells."""
     q = quote_ident(col)
+    blank = any(v is None or str(v).strip() == "" for v in values)
+    values = [v for v in values if v is not None and str(v).strip() != ""]
+    if not values:
+        return f"(NULLIF(TRIM(CAST({q} AS VARCHAR)), '') IS NULL)" if blank else "FALSE"
     texts = ", ".join(sql_literal(str(v).strip()) for v in values)
     nums = []
     for v in values:
@@ -49,6 +54,8 @@ def _match(col: str, values: list) -> str:
     cond = f"TRIM(CAST({q} AS VARCHAR)) IN ({texts})"
     if nums:
         cond = f"({cond} OR TRY_CAST({q} AS DOUBLE) IN ({', '.join(nums)}))"
+    if blank:
+        cond = f"({cond} OR NULLIF(TRIM(CAST({q} AS VARCHAR)), '') IS NULL)"
     return f"COALESCE({cond}, FALSE)"
 
 
@@ -117,7 +124,9 @@ def convert(con: duckdb.DuckDBPyConnection, m: NcMapping, folder: Path, app_map:
     join = ""
     if cols.get("app"):
         from app.core.apps import name_table
-        con.register("__nc_app_names", name_table(con, cols["app"], f"({keep}) AND NOT ({drop})", app_map))
+        con.register("__nc_app_names", name_table(con, cols["app"], f"({keep}) AND NOT ({drop})", app_map,
+                                                         title_col=cols.get("screen"),
+                                                         people_col=cols.get("actor"), hints=True))
         join = f" LEFT JOIN __nc_app_names ON __app_raw = CAST(r.{quote_ident(cols['app'])} AS VARCHAR)"
     select = standard_select(con, m, bool(join))
     truth = eval_select(m)

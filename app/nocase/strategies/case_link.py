@@ -81,6 +81,9 @@ class CaseColumn(_CaseLink):
         case = caps.get("case_id")
         if not case:
             return False, "no case_id column is mapped"
+        if case.get("partial"):
+            return True, ("the mapped case_id is on part of the work only (" + "; ".join(case["reasons"])
+                          + "): its cases give the real transitions between steps, the rest stays without a case")
         if case["verdict"] != "usable":
             return False, f"the mapped case_id is {case['verdict'].replace('_', ' ')}: " + "; ".join(case["reasons"])
         return True, "the mapped case_id passes the case checks"

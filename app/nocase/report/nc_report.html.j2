@@ -38,8 +38,8 @@ td.n,th.n{text-align:right}.caption{color:#5a6475;font-size:12px}.draft{color:#b
 <section id="s5"><h2>5. Candidate process map</h2>
 {% if flow %}<div id="map" class="svg">{% if viz_mode == "off" %}<div class="na">Map drawing is switched off; see the step table.</div>{% endif %}</div>{{ draw("map", flow.dot) }}
 <p class="caption">Step order: {{ order_source }}. Dashed arrows: one step followed by another inside a person's work episode (at least {{ flow.min_episodes }} episodes, {{ flow.min_actors }}+ people). Dotted: the documented order, with the share of evidence in that direction.</p>
-<table><tr><th>From</th><th>To</th><th>Status</th><th class="n">Times</th><th class="n">Episodes</th><th class="n">People</th></tr>
-{% for e in drawn %}<tr><td>{{ e.src }}</td><td>{{ e.dst }}</td><td>{{ e.status }}</td><td class="n">{{ e.count | cnt }}</td><td class="n">{{ e.episodes | cnt }}</td><td class="n">{{ e.actors | cnt }}</td></tr>{% endfor %}</table>
+<table><tr><th>From</th><th>To</th><th>Status</th><th class="n">Times</th><th class="n">Seen in</th><th class="n">People</th></tr>
+{% for e in drawn %}<tr><td>{{ e.src }}</td><td>{{ e.dst }}</td><td>{{ e.status }}</td><td class="n">{{ e.count | cnt }}</td><td class="n">{{ e.get('episodes', e.get('cases')) | cnt }}</td><td class="n">{{ e.get('actors') | cnt }}</td></tr>{% endfor %}</table>
 {% else %}<p class="na">No map yet.</p>{% endif %}</section>
 
 <section id="s6"><h2>6. Steps in business order</h2>

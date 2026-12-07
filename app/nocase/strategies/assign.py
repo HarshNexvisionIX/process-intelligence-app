@@ -18,6 +18,7 @@ import hashlib
 import json
 import re
 
+import numpy as np
 import pandas as pd
 
 from app.nocase import library
@@ -77,10 +78,33 @@ class LibraryRules(_Layer):
         if not ctx.process:
             return False, "no process chosen (--process)"
         rules = library.load_rules(ctx.process)
+        links = library.load_screen_map(ctx.process)
+        if links:
+            return True, f"{len(links)} confirmed screen link(s) and {len(rules)} rule(s) in the {ctx.process} library"
         return (bool(rules), f"{len(rules)} rule(s) in the {ctx.process} library" if rules
                 else f"the {ctx.process} library has no rules.yaml yet")
 
     def layer(self, units, state):
+        # confirmed screen links first (exact unit identity; a link to no step marks the unit as other work)
+        links = state.get("screen_links") or {}
+        if links:
+            # one pass: the link of every open unit, then the columns set together (a row-by-row .loc of 40,000
+            # links took minutes on a large file); the same values as setting them one unit at a time
+            open_ = units[units["status"].isna()]
+            hits = pd.Series([links.get(library.screen_key(a, s_, c)) for a, s_, c in
+                              zip(open_["app"], open_["screen_clean"], open_["action_clean"])], index=open_.index,
+                             dtype=object)
+            hits = hits[hits.notna()]
+            to_step = hits[[bool(h.get("step")) for h in hits]]
+            to_other = hits[[not h.get("step") for h in hits]]
+            if len(to_step):
+                units.loc[to_step.index, "step"] = [h["step"] for h in to_step]
+                units.loc[to_step.index, "stage"] = [h.get("stage") for h in to_step]
+                units.loc[to_step.index, ["source", "status", "rule_id"]] = ["rule", "rule", "screen_map"]
+                units.loc[to_step.index, "confidence"] = 1.0
+            if len(to_other):
+                units.loc[to_other.index, ["source", "status", "rule_id"]] = ["rule", "other_work", "screen_map"]
+                units.loc[to_other.index, "confidence"] = 1.0
         rules = state["rules"]
         allowed = set(_acfg()["rule_statuses"])
         texts = sorted(set(units["screen_clean"].dropna().astype(str)) | set(units["action_clean"].dropna().astype(str)))
@@ -368,9 +392,16 @@ def _neighbour_steps(ev: pd.DataFrame, units: pd.DataFrame) -> dict[str, list[st
     step = ev["l3"].fillna(ev["unit_id"].map(units["step"]))
     d = ev.assign(step=step)
     known = d.dropna(subset=["step"])[["episode_id", "unit_id", "step"]]
-    pairs = d[["episode_id", "unit_id"]].drop_duplicates().merge(known, on="episode_id", suffixes=("", "_n"))
-    pairs = pairs[pairs["unit_id"] != pairs["unit_id_n"]]
-    top = pairs.groupby(["unit_id", "step"]).size().reset_index(name="n").sort_values(
+    # Counted, not joined event by event: per episode the events of each step, minus the unit's own events of that
+    # step. (Joining every unit of an episode with every labelled event of it grows with the square of the episode
+    # size and stalls on exports where most events carry a label.)
+    per_ep = known.groupby(["episode_id", "step"]).size().rename("n").reset_index()
+    own = known.groupby(["episode_id", "unit_id", "step"]).size().rename("own")
+    pairs = d[["episode_id", "unit_id"]].drop_duplicates().merge(per_ep, on="episode_id")
+    pairs = pairs.join(own, on=["episode_id", "unit_id", "step"])
+    pairs["n"] = pairs["n"] - pairs["own"].fillna(0).astype(int)
+    pairs = pairs[pairs["n"] > 0]
+    top = pairs.groupby(["unit_id", "step"])["n"].sum().reset_index(name="n").sort_values(
         ["unit_id", "n", "step"], ascending=[True, False, True])
     return {u: list(g["step"].head(2)) for u, g in top.groupby("unit_id")}
 
@@ -394,6 +425,38 @@ def infer_generic(ev: pd.DataFrame, generic: set[str]) -> pd.DataFrame:
     ev.loc[mask, "step"] = ev.loc[mask, "episode_id"].map(best["step"])
     ev.loc[mask, "step_source"] = "episode_neighbours"
     ev.loc[mask, "step_status"] = "inferred"
+    return ev
+
+
+def infer_from_screen_links(con, ctx, ev: pd.DataFrame, generic: set[str]) -> pd.DataFrame:
+    """With confirmed screen links (steps found in the data and approved): events of generic screens, or of
+    windows that only name their application, still without a step take the step - or "other work" - of the
+    nearer (in time) linked event of the same person's session, as the discovery did when it was checked
+    (engine/discover.fill_generic). Status inferred, source session_neighbours (counted as inferred hours)."""
+    from app.nocase.engine import discover as disc
+    units = pd.read_parquet(ctx.path("nc_units.parquet"), columns=["unit_id", "app", "screen_clean"])
+    loose = set(units.loc[disc.shell(units).values, "unit_id"]) | generic
+    open_ = ev["step"].isna() & ~ev["step_status"].isin(["other_work", "general"]) & ev["unit_id"].isin(loose)
+    if not open_.any():
+        return ev
+    t = con.execute(f"SELECT eid, ts, actor FROM {ctx.events_sql()}").df()
+    x = ev[["eid", "unit_id", "step", "step_status"]].merge(t, on="eid", how="left")
+    x = x.sort_values(["actor", "ts", "eid"], kind="stable")
+    x["sess"] = disc._sessions(x)
+    lab = x["step"].where(x["step"].notna(), np.where(x["step_status"].eq("other_work"), "\0other",
+                                                      np.where(x["step_status"].eq("general"), "\0general", None)))
+    lab = lab.where(~x["unit_id"].isin(loose) | x["step"].notna(), None)
+    fill = disc.fill_generic(x.assign(unit_id=x.index), dict(zip(x.index[lab.notna()], lab[lab.notna()])))
+    got = pd.Series(fill.values, index=x["eid"].values)
+    idx = ev.index[open_]
+    new = ev.loc[idx, "eid"].map(got)
+    step = new.where(new.ne("\0other"))
+    ev.loc[idx, "step"] = step
+    ev.loc[idx[step.notna().values], ["step_source", "step_status"]] = ["session_neighbours", "inferred"]
+    ev.loc[idx[new.eq("\0other").values], ["step_source", "step_status"]] = ["session_neighbours", "other_work"]
+    ev.loc[idx[new.eq("\0general").values], ["step_source", "step_status"]] = ["session_neighbours", "general"]
+    step = ev.loc[idx, "step"]
+    ev.loc[idx[step.isin(["\0general", "\0other"]).values], "step"] = None
     return ev
 
 
@@ -421,6 +484,12 @@ def run_assign(con, ctx: Context) -> dict:
     labels = con.execute(f"""SELECT unit_id, l3, COUNT(*) AS n FROM {ctx.events_sql()}
                              WHERE l3 IS NOT NULL GROUP BY 1, 2""").df()
     pack = library.load_pack(ctx.process) if ctx.process else None
+    stage_of = library.step_stage(pack)
+    # the approved steps define the process: an export label counts only when it IS one of them. Labels that are
+    # not (e.g. broad labels, when the steps were found in the data or taken from the documents) give way to the
+    # confirmed screen links and the other layers, so the map never mixes two sets of steps
+    if stage_of:
+        labels = labels[labels["l3"].isin(set(stage_of))]
     cols = [r[0] for r in con.execute(f"DESCRIBE SELECT * FROM {ctx.events_sql()}").fetchall()]
     events = con.execute(f"SELECT eid, unit_id, l3, screen_clean{', episode_id' if 'episode_id' in cols else ''} "
                          f"FROM {ctx.events_sql()}").df()
@@ -428,10 +497,10 @@ def run_assign(con, ctx: Context) -> dict:
     sc = load_scores(ctx.folder)
     conf = max([sc.get(k, {}).get("score") or 0.0 for k in ("screen", "action")] + [0.0])
     state = {"labels": labels, "conflicts": [], "rules": library.load_rules(ctx.process) if ctx.process else [],
+             "screen_links": library.load_screen_map(ctx.process) if ctx.process else {},
              "rule_problems": {}, "rules_not_applied": [], "pack": pack, "ctx": ctx, "events": events,
              "ai_confidence": round(float(conf), 4) if conf else float(_acfg()["ai_default_confidence"]),
              "ai_rules": [], "ai_rejected": [], "ai_cannot": [], "ai_note": None}
-    stage_of = library.step_stage(pack)
     names = order("assign")
     if "assign" in ctx.forced:
         names = [ctx.forced["assign"], "Unassigned"]
@@ -458,23 +527,51 @@ def run_assign(con, ctx: Context) -> dict:
     # events: own label first (observed), else the unit's assignment
     con.register("__nc_assign", out)
     con.register("__nc_stage", pd.DataFrame({"step": list(stage_of), "pstage": list(stage_of.values())}).astype(object))
+    own = "ps.step IS NOT NULL" if stage_of else "e.l3 IS NOT NULL"      # an own label that is an approved step
     ev = con.execute(f"""
         SELECT e.eid,
-               COALESCE(e.l3, a.step) AS step,
-               CASE WHEN e.l3 IS NOT NULL THEN COALESCE(ps.pstage, e.l2) ELSE a.stage END AS stage,
-               CASE WHEN e.l3 IS NOT NULL THEN 'source_label' ELSE a.source END AS step_source,
-               CASE WHEN e.l3 IS NOT NULL THEN 'observed' ELSE a.status END AS step_status
+               CASE WHEN {own} THEN e.l3 ELSE a.step END AS step,
+               CASE WHEN {own} THEN COALESCE(ps.pstage, e.l2) ELSE a.stage END AS stage,
+               CASE WHEN {own} THEN 'source_label' ELSE a.source END AS step_source,
+               CASE WHEN {own} THEN 'observed' ELSE a.status END AS step_status
                {', e.episode_id' if 'episode_id' in cols else ''}, e.unit_id
         FROM {ctx.events_sql()} e JOIN __nc_assign a USING (unit_id)
         LEFT JOIN __nc_stage ps ON ps.step = e.l3""").df()
     generic = set(out.loc[out["is_generic"].astype(bool), "unit_id"])
     ev.loc[ev["step_status"] == "unassigned", "step"] = None
+    # evidence tiers (engine/tiers.py): container time (an inbox, a calendar, a blank workbook) with no label and
+    # nothing specific on screen leaves the steps as "general" time before the vague windows take their neighbours
+    from app.nocase.engine import tiers
+    tu = units.reset_index()[["unit_id", "app", "screen_clean", "action_clean"]]
+    own_l3 = events.set_index("eid")["l3"]
+    from app.nocase.engine import discover as disc
+    vague = generic | set(tu.loc[disc.shell(tu).values, "unit_id"])
+    ev = tiers.apply(ev, tu, own_l3, pack, vague, refill=bool(state.get("screen_links")))
     if any(x["strategy"] == "AiProposedRules" and x["applies"] for x in layers):   # part of the AI layer (N3 4)
         ev = infer_generic(ev, generic)
-    ev.loc[ev["step"].isna(), ["step_source", "step_status"]] = ["unassigned", "unassigned"]
+    if state.get("screen_links"):
+        ev = infer_from_screen_links(con, ctx, ev, generic)
+    # confirmed "not this process" (a reviewed screen link with no step) keeps its status: it is other work, not
+    # work still waiting for a step
+    # the export's own process flag (written by the Studio when the user maps one): an event it marks as
+    # non-process is other work, never a process step, unless it carries the file's own label of an approved step
+    from app.nocase.engine.catalogue import FLAG_FILE
+    from app.core.config import settings as _settings
+    fp = ctx.folder / FLAG_FILE
+    if fp.exists() and _settings()["nocase"].get("respect_process_flag", True):
+        np_ = set(pd.read_parquet(fp).query("process == False")["eid"].astype("int64"))
+        out_ = ev["eid"].astype("int64").isin(np_) & ev["step_source"].ne("source_label")
+        ev.loc[out_, ["step", "stage"]] = None
+        ev.loc[out_, ["step_source", "step_status"]] = ["process_flag", "other_work"]
+    keep = ev["step_status"].isin(["other_work", "general"])
+    ev.loc[ev["step"].isna() & ~keep, ["step_source", "step_status"]] = ["unassigned", "unassigned"]
     inferred = ev["step_status"] == "inferred"
     ev.loc[inferred, "stage"] = ev.loc[inferred, "step"].map(stage_of)
-    ev = ev[["eid", "step", "stage", "step_source", "step_status"]]
+    nb = ev["step"].notna() & ev["step_source"].isin(["session_neighbours", "episode_neighbours"])
+    ev.loc[nb, "evidence"] = "neighbour"
+    ev.loc[ev["step_status"].eq("general"), "evidence"] = "general"
+    ev = ev[["eid", "step", "stage", "step_source", "step_status", "evidence"]]
+    ev["evidence"] = ev["evidence"].astype("string")
     from app.nocase.strategies.episodes import attach
     attach(con, ctx, ev)
     quality = assign_quality(ctx, state, layers)

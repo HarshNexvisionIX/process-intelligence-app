@@ -328,3 +328,32 @@ def test_draft_from_several_documents_merges_steps(api, monkeypatch):
     assert any("Invented Step" in d and "deck.txt" in d for d in result.dropped)
     assert "2 documents (sop.txt, deck.txt)" in result.definition.source
     assert "— deck.txt]" in next(s for s in result.definition.steps if s["name"] == "Pay Invoice")["description"]
+
+
+def test_json_mode_refusal_is_asked_again_without_json_mode(api):
+    """Groq answers 400 json_validate_failed when its own answer is not valid JSON in JSON mode: the same provider
+    is asked once more without JSON mode, and the provider's reason is shown."""
+    api.reply("groq", (400, {"error": {"message": "Failed to generate JSON", "code": "json_validate_failed"}}, {}),
+              (200, None, {}))
+    r = ai_client.complete("summary", [{"role": "user", "content": "hi"}])
+    assert r.provider == "groq" and api.called("groq") == 2
+    assert any("json_validate_failed" in e and "without JSON mode" in e for e in r.errors)
+    second = [b for p, path, b in api.requests if p == "groq" and path.endswith("/chat/completions")][1]
+    assert "response_format" not in second
+
+
+def test_a_refusal_shows_the_providers_reason(api):
+    api.reply("groq", (400, {"error": {"message": "x", "code": "context_length_exceeded"}}, {}))
+    with pytest.raises(ai_client.AIUnavailable) as e:
+        ai_client.complete("summary", [{"role": "user", "content": "hi"}], json_expected=False, only="groq")
+    assert "groq: 400 (context_length_exceeded)" in e.value.short()
+
+
+def test_answer_budget_is_trimmed_to_fit_a_per_minute_limit():
+    from app.core import ai_client as ac
+    p = {"key": "x", "limits": {"tpm": 8000}}
+    msgs = [{"role": "user", "content": "a" * 14000}]                # 3,500 input tokens
+    out, tokens = ac._fit_output(p, msgs, 4500, ac.estimate_tokens(msgs, 4500))
+    assert tokens <= 8000 and out == 4500 - (ac.estimate_tokens(msgs, 4500) - 8000)
+    out, tokens = ac._fit_output(p, msgs * 3, 4500, ac.estimate_tokens(msgs * 3, 4500))
+    assert out == 4500 and tokens > 8000                              # too far over: left as it is (skipped)

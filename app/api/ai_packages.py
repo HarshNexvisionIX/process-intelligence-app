@@ -24,7 +24,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from app.nocase.ai_gateway import Answer, Gateway
-from app.nocase.payloads import PayloadError, guard
+from app.nocase.payloads import PayloadError, guard, scrub_messages
 
 PACKAGES_FILE = "ai_packages.json"
 APPROVALS_FILE = "ai_approvals.json"
@@ -46,6 +46,43 @@ TASKS = {
                     "event count, share of hours, the screens usually used with it.",
         "never": "Raw event rows, user IDs, case IDs, single-event timestamps, document text, numbers of 4+ digits.",
         "uses_answer": "Proposed rules (rules.proposed.yaml) used on the map as 'proposed' until accepted."},
+    "nc_design_process": {
+        "title": "Design the process from the data (Level 2, 3, 4)",
+        "purpose": "Ask the AI to design the stages (Level 2), steps (Level 3) and activities (Level 4) of the process, "
+                   "with definitions, from the most used work patterns, and to put each of those patterns in a step. "
+                   "You review and edit the design before anything else uses it.",
+        "includes": "The process name; how the rows were scoped; an overview (hours, people, days, applications and "
+                    "the file's own labels, as shares); the masked text of the process documents; per work pattern: "
+                    "application, masked screen title pattern, masked user action, share of hours, number of people, "
+                    "the file's own labels and the patterns used right before / after it.",
+        "never": "Raw event rows, people, user or case IDs, dates, e-mail addresses or domains, numbers of 4+ digits, "
+                 "names of suppliers, clients and people, words on the never-send list.",
+        "uses_answer": "Shown as an editable design (stages, steps, activities); the patterns' steps are used when "
+                       "you apply it, after your review.",
+    },
+    "nc_classify_patterns": {
+        "title": "Put the remaining work patterns in the designed steps",
+        "purpose": "Ask the AI to put the next most used work patterns into the steps and activities of the design "
+                   "you reviewed, in small batches that fit any provider.",
+        "includes": "Your reviewed design (stages, steps, activities, definitions, clue words); per work pattern: "
+                    "application, masked screen title pattern, masked user action, share of hours, number of people, "
+                    "the file's own labels and the patterns used right before / after it.",
+        "never": "Raw event rows, people, user or case IDs, dates, e-mail addresses or domains, numbers of 4+ digits, "
+                 "names of suppliers, clients and people, words on the never-send list.",
+        "uses_answer": "Each pattern's step and activity; patterns not sent are placed locally from these answers. "
+                       "You review the low-confidence ones before applying.",
+    },
+    "nc_discover_steps": {
+        "title": "Name the steps found in the data",
+        "purpose": "Ask the AI to name each group of screens the app found in the data (step, stage, Level 4 "
+                   "activities), match it to a documented step, or mark it as other work. You review every answer "
+                   "before it becomes the stages and steps.",
+        "includes": "The process name; the documented steps (names, short descriptions); per group: applications, "
+                    "screen templates (names of suppliers, clients and people replaced), clicks, shares of hours, "
+                    "the groups usually before / after it.",
+        "never": "Raw event rows, people, user or case IDs, dates, e-mail addresses, numbers of 4+ digits, names of "
+                 "things.",
+        "uses_answer": "Suggested step, stage and document link per group on Business context (Steps found in the data)."},
     "nc_activities": {
         "title": "Name activities inside each step",
         "purpose": "Ask the AI to group the clicks inside one step into a few named Level 4 activities.",
@@ -109,6 +146,13 @@ def fingerprint(messages: list[dict]) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def sent_fingerprint(messages: list[dict]) -> str:
+    """The fingerprint of a request as it is prepared, approved and sent: after the masking every gateway does
+    first (scrub_messages). Comparing an approval with the unmasked request would never match once anything
+    was masked."""
+    return fingerprint(scrub_messages(messages))
+
+
 def _content_json(messages: list[dict]):
     """The JSON part of a message, when the message is (or ends with) a JSON object: shown as JSON in the UI."""
     out = []
@@ -150,6 +194,7 @@ class PreviewGateway(Gateway):
         return None          # always build the package, so the reviewer sees it even before AI is set up
 
     def ask(self, task, messages, check, retry=None):
+        messages = scrub_messages(messages)          # the package shows exactly what would be sent: masked values
         try:
             guard(messages)
         except PayloadError as exc:

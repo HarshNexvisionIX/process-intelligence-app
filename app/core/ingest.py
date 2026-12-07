@@ -452,6 +452,38 @@ def attribute_name(column: str) -> str:
     return f"attr_{clean}"
 
 
+def fill_activity_sql(std_query: str, mapping: dict) -> str:
+    """Events with a case ID but no activity (desktop recorders leave the step label empty on part of the
+    clicks) take the activity of the NEAREST labelled event of the same case, before or after it in time;
+    `activity_filled` marks them, so they are counted apart and never mistaken for recorded labels. Off with
+    ingest.fill_missing_activity: false, or per file with mapping["fill_missing_activity"] = False. Events whose
+    case has no labelled event keep an empty activity."""
+    on = mapping.get("fill_missing_activity")
+    if on is None:
+        on = bool(settings()["ingest"].get("fill_missing_activity", True))
+    if not on:
+        return f"SELECT *, FALSE AS activity_filled FROM ({std_query})"
+    lab_ts = "CASE WHEN activity IS NOT NULL THEN ts_start END"
+    return f"""
+        SELECT * EXCLUDE (__p_act, __n_act, __p_ts, __n_ts) REPLACE (
+                 CASE WHEN activity IS NOT NULL OR case_id IS NULL THEN activity
+                      WHEN __p_act IS NULL THEN __n_act
+                      WHEN __n_act IS NULL THEN __p_act
+                      WHEN abs(epoch(ts_start) - epoch(__p_ts)) <= abs(epoch(__n_ts) - epoch(ts_start)) THEN __p_act
+                      ELSE __n_act END AS activity),
+               activity IS NULL AND case_id IS NOT NULL AND COALESCE(__p_act, __n_act) IS NOT NULL AS activity_filled
+        FROM (SELECT *,
+                     last_value(activity IGNORE NULLS) OVER w_prev AS __p_act,
+                     last_value({lab_ts} IGNORE NULLS) OVER w_prev AS __p_ts,
+                     first_value(activity IGNORE NULLS) OVER w_next AS __n_act,
+                     first_value({lab_ts} IGNORE NULLS) OVER w_next AS __n_ts
+              FROM ({std_query})
+              WINDOW w_prev AS (PARTITION BY case_id ORDER BY ts_start, src_row
+                                ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING),
+                     w_next AS (PARTITION BY case_id ORDER BY ts_start, src_row
+                                ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING))"""
+
+
 def normalise(con: duckdb.DuckDBPyConnection, mapping: dict, out_path: Path,
               app_map: dict | None = None) -> dict:
     """Write events.parquet with the standard columns.
@@ -499,6 +531,10 @@ def normalise(con: duckdb.DuckDBPyConnection, mapping: dict, out_path: Path,
     # milestone candidates): they all come from this one query. Derived cases are hashed already.
     case_sql = (f"CAST({quote_ident(case_col)} AS VARCHAR)" if case_col == CASE_COL
                 else hash_case_sql(f"CAST({quote_ident(case_col)} AS VARCHAR)"))
+    if mapping.get("case_rows"):
+        from app.core.mapping import case_rows_sql
+        # a case is process work: rows the file marks as outside the process keep their time (insights) but no case
+        case_sql = f"CASE WHEN {case_rows_sql(mapping)} THEN {case_sql} END"
     select = [
         f"{case_sql} AS case_id",
         # Near-identical names merged on page 2 (activity_renames.py), before repeats are merged.
@@ -515,7 +551,8 @@ def normalise(con: duckdb.DuckDBPyConnection, mapping: dict, out_path: Path,
     if app_col:
         from app.core.apps import name_table  # local import avoids a cycle
         # One row per recorded value -> shown name; joined, so only the name is written.
-        con.register("__app_names", name_table(con, app_col, scope_where(mapping), app_map))
+        con.register("__app_names", name_table(con, app_col, scope_where(mapping), app_map,
+                                                     title_col=title_col, people_col=res_col))
         join = f" LEFT JOIN __app_names ON __app_raw = CAST({quote_ident(app_col)} AS VARCHAR)"
         select.append("CAST(__app_name AS VARCHAR) AS application")
     else:
@@ -560,6 +597,7 @@ def normalise(con: duckdb.DuckDBPyConnection, mapping: dict, out_path: Path,
     # The row number is taken BEFORE the join, so it is the position in the file (scan order).
     rowed = f"(SELECT *, row_number() OVER () AS __src_row FROM {SOURCE_VIEW}) AS {SOURCE_VIEW}"
     std_query = f"SELECT {', '.join(select)} FROM {rowed}{join} WHERE {scope_where(mapping)}"
+    std_query = fill_activity_sql(std_query, mapping)
     if mapping.get("merge_repeats"):
         final_query = merge_repeats_sql(std_query, attr_aliases)
     else:
@@ -594,6 +632,9 @@ def normalise(con: duckdb.DuckDBPyConnection, mapping: dict, out_path: Path,
     # Nothing is dropped silently: report how many rows the filters left out.
     result["rows_in_file"] = con.execute(f"SELECT COUNT(*) FROM {SOURCE_VIEW}").fetchone()[0]
     result["rows_left_out"] = result["rows_in_file"] - result["events_before_merge"]
+    filled = int(con.execute(f"SELECT COUNT(*) FROM ({std_query}) WHERE activity_filled").fetchone()[0])
+    if filled:                                   # reported only when it happened
+        result["activities_filled"] = filled
     result["columns_left_out"] = sorted(left_out)
     result["scope"] = capture_scope(con, mapping, out_path.parent / SCOPE_FILE)
     candidates_path = out_path.parent / "milestone_candidates.parquet"
@@ -778,7 +819,8 @@ def merge_repeats_sql(std: str, attrs: list[str]) -> str:
                SUM(active_s)                     AS active_s,
                SUM(wait_s)                       AS wait_s,
                SUM(tat_s)                        AS tat_s,
-               MIN(src_row)                      AS src_row
+               MIN(src_row)                      AS src_row,
+               bool_and(activity_filled)         AS activity_filled
                {first_attrs},
                COUNT(*)                          AS merged_events
         FROM r

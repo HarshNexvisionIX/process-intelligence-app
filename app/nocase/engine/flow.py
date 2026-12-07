@@ -30,13 +30,35 @@ def _cfg() -> dict:
     return settings()["nocase"]["flow"]
 
 
+def sessions(runs: pd.DataFrame) -> pd.DataFrame:
+    """The step runs (unassigned ones left out) with a work SESSION per actor: a new session after
+    nocase.flow.session_gap_minutes without a step run. Sessions, not the picked episodes, carry the order between
+    steps: an episode strategy may cut on every change of application, and steps in different applications (an
+    ERP screen, then an e-mail) would then never follow each other."""
+    gap = float(_cfg().get("session_gap_minutes") or settings()["nocase"]["episodes"]["gap_minutes"]) * 60
+    r = runs[runs["step"] != UNASSIGNED].sort_values(["actor", "start"], kind="stable").copy()
+    prev_end = r.groupby("actor", dropna=False)["end"].shift()
+    new = prev_end.isna() | ((r["start"] - prev_end).dt.total_seconds() > gap)
+    r["session"] = new.cumsum()
+    return r
+
+
 def _edge_table(runs: pd.DataFrame) -> pd.DataFrame:
-    r = runs[runs["step"] != UNASSIGNED].sort_values(["actor", "episode_id", "start"])
-    nxt = r.groupby(["actor", "episode_id"], dropna=False)["step"].shift(-1)
+    r = sessions(runs)
+    nxt = r.groupby("session")["step"].shift(-1)
     e = r.assign(dst=nxt).dropna(subset=["dst"])
     e = e[e["dst"] != e["step"]]
     e["week"] = e["start"].dt.strftime("%G-%V")
     return e.rename(columns={"step": "src"})
+
+
+def _min_sessions(multi: int) -> int:
+    """Sessions an inferred edge needs: a share of the sessions that hold two different steps, between a floor and
+    the configured maximum, so a small dataset can still show its order and a large one keeps only solid evidence."""
+    import math
+    c = _cfg()
+    return int(min(int(c["min_episodes"]), max(int(c.get("min_episodes_floor", c["min_episodes"])),
+                                                math.ceil(float(c.get("min_episodes_share", 0)) * multi))))
 
 
 def _consistency(e: pd.DataFrame, a: str, b: str, by: str) -> float | None:
@@ -66,30 +88,49 @@ def build(folder: Path, process: str | None = None) -> dict:
                       "events": int(len(d)), "hours": round(float(d["sec"].sum() / 3600), 6),
                       "actors": int(d["actor"].nunique())})
     e = _edge_table(runs)
-    # episodes in which one person worked on at least two DIFFERENT steps (the only ones that can show an order)
-    multi = int(runs[runs["step"] != UNASSIGNED].groupby(["actor", "episode_id"], dropna=False)["step"].nunique()
-                .gt(1).sum())
+    sess = sessions(runs)
+    # sessions in which one person worked on at least two DIFFERENT steps (the only ones that can show an order)
+    multi = int(sess.groupby("session")["step"].nunique().gt(1).sum())
+    need = _min_sessions(multi)
+    actors_total = int(runs["actor"].nunique())
+    need_actors = min(int(c["min_actors"]), max(1, actors_total))     # one person's data can still show an order
     edges = []
     for (a, b), g in e.groupby(["src", "dst"]):
-        episodes = g[["actor", "episode_id"]].drop_duplicates()
+        episodes = g["session"].nunique()
         actors = int(g["actor"].nunique())
-        keep = len(episodes) >= int(c["min_episodes"]) and actors >= int(c["min_actors"])
-        edges.append({"src": a, "dst": b, "status": "inferred", "count": int(len(g)), "episodes": int(len(episodes)),
-                      "actors": actors, "share_of_episodes": round(len(episodes) / multi, 6) if multi else 0.0,
+        keep = episodes >= need and actors >= need_actors
+        edges.append({"src": a, "dst": b, "status": "inferred", "count": int(len(g)), "episodes": int(episodes),
+                      "actors": actors, "share_of_episodes": round(episodes / multi, 6) if multi else 0.0,
                       "consistency_across_actors": _consistency(e, a, b, "actor"),
                       "consistency_across_weeks": _consistency(e, a, b, "week"), "kept": bool(keep)})
+    _connect(edges, [n["step"] for n in nodes])
     inferred = {(x["src"], x["dst"]): x for x in edges}
+    # where the work starts and ends: the first and the last step of each session
+    first = sess.groupby("session")["step"].first().value_counts()
+    last = sess.groupby("session")["step"].last().value_counts()
+    n_sess = int(sess["session"].nunique())
+    starts = [{"step": s, "sessions": int(n), "share": round(n / n_sess, 6)} for s, n in first.items()]
+    ends = [{"step": s, "sessions": int(n), "share": round(n / n_sess, 6)} for s, n in last.items()]
     # observed: directly-follows inside linked cases (case mode only)
-    observed = []
+    # observed: directly-follows inside cases - also when only SOME events carry a case ID (a partial case
+    # column): those cases show real hand-overs between people that work sessions cannot
+    observed, observed_cases = [], 0
     d = load_decisions(folder).get("case_link") or {}
-    if d.get("decision") == "case" and (folder / "nc_case_links.parquet").exists():
+    # a mapped case column (even partial) or a case decision; an ID pattern found in text alone is not trusted
+    trusted = d.get("decision") in ("case", "partial") or d.get("strategy") == "CaseColumn"
+    if trusted and (folder / "nc_case_links.parquet").exists():
         links = pd.read_parquet(folder / "nc_case_links.parquet")
         j = ev[ev["step"].notna()].merge(links[links["used"].astype(bool)][["eid", "case_id"]], on="eid")
         j = j.sort_values(["case_id", "ts", "eid"])
         seq = j[j["step_label"].ne(j.groupby("case_id")["step_label"].shift())]
-        nxt = seq.groupby("case_id")["step_label"].shift(-1)
-        pairs = seq.assign(dst=nxt).dropna(subset=["dst"]).groupby(["step_label", "dst"]).size()
-        observed = [{"src": a, "dst": b, "status": "observed", "count": int(n)} for (a, b), n in pairs.items()]
+        observed_cases = int(seq["case_id"].nunique())
+        if observed_cases >= int(c["case_min_cases"]):
+            nxt = seq.groupby("case_id")["step_label"].shift(-1)
+            e2 = seq.assign(dst=nxt).dropna(subset=["dst"])
+            pairs = e2.groupby(["step_label", "dst"])["case_id"].agg(["size", "nunique"])
+            observed = [{"src": a, "dst": b, "status": "observed", "count": int(r["size"]), "cases": int(r["nunique"]),
+                         "share_of_cases": round(float(r["nunique"]) / observed_cases, 6)}
+                        for (a, b), r in pairs.iterrows()]
     # documented: the pack's business order, with the inferred support in that direction
     confirmed = (prov or {}).get("status") == "sme_confirmed"
     approved = _approved_edges(process)
@@ -100,17 +141,37 @@ def build(folder: Path, process: str | None = None) -> dict:
         fwd = inferred.get((a, b), {}).get("count", 0)
         rev = inferred.get((b, a), {}).get("count", 0)
         status = "sme_confirmed" if confirmed or (a, b) in approved else "documented"
+        # the share "this way" only when the data has enough transitions between the two steps to judge by
+        # (the same bar as an inferred edge); fewer: the order comes from the documents / review alone
         spine.append({"src": a, "dst": b, "status": status, "label": (prov or {}).get("label"),
-                      "support": round(fwd / (fwd + rev), 6) if fwd + rev else None, "count": int(fwd)})
+                      "support": round(fwd / (fwd + rev), 6) if fwd + rev >= need else None, "count": int(fwd),
+                      "back": int(rev)})
     # documented steps the data does not show yet: drawn greyed, so the whole intended process is visible
     seen = {n["step"] for n in nodes}
     missing = [st for st in library.step_order(pack) if st not in seen] if pack else []
     out = {"nodes": nodes, "missing": [{"step": st, "stage": stage_of.get(st)} for st in missing],
-           "edges": edges, "observed": observed, "spine": spine, "order_source": prov,
-           "multi_step_episodes": multi, "min_episodes": c["min_episodes"], "min_actors": c["min_actors"]}
+           "edges": edges, "observed": observed, "observed_cases": observed_cases, "spine": spine, "order_source": prov,
+           "starts": starts, "ends": ends, "sessions": n_sess,
+           "multi_step_episodes": multi, "min_episodes": need, "min_actors": need_actors}
     out["dot"] = dot(out, library.step_order(pack) if pack else None)
     (folder / FLOW_FILE).write_text(json.dumps(out, indent=2, default=str), encoding="utf-8")
     return out
+
+
+def _connect(edges: list[dict], steps: list[str]) -> None:
+    """No step left on its own: a step with no kept edge at all gets its most frequent incoming and outgoing
+    transition, marked weak (drawn dotted, listed with its counts) - only transitions really seen, never made up.
+    A step with an edge on one side only is a start or an end of the work; the Start / End boxes cover that side."""
+    linked = {x["src"] for x in edges if x["kept"]} | {x["dst"] for x in edges if x["kept"]}
+    for s in steps:
+        if s in linked:
+            continue
+        for side in ("src", "dst"):
+            cand = sorted((x for x in edges if x[side] == s and not x["kept"]),
+                          key=lambda x: (-x["episodes"], -x["count"], x["src"], x["dst"]))
+            if cand:
+                cand[0].update(kept=True, weak=True)
+                linked |= {cand[0]["src"], cand[0]["dst"]}
 
 
 def _approved_edges(process: str | None) -> set[tuple[str, str]]:
@@ -176,7 +237,8 @@ def dot(flow: dict, business_order: list[str] | None = None) -> str:
     for a, b in zip(order, order[1:]):
         x = spine.get((a, b))
         if x:
-            sup = "" if x["support"] is None else f'{100 * x["support"]:.0f}% this way'
+            sup = (f'{100 * x["support"]:.0f}% this way' if x["support"] is not None
+                   else "too few transitions in the data" if x.get("count", 0) + x.get("back", 0) else "")
             lines.append(f'{_q(a)} -> {_q(b)} [style={STYLE[x["status"]]}, label={_q(sup)}];')
         elif business_order:
             lines.append(f'{_q(a)} -> {_q(b)} [style=dotted, color="#b8c2c9"];')

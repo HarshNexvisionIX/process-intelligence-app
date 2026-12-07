@@ -1,7 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react'
-import { ArrowRight, BookOpen, CheckCircle2, FileUp, Plus, Send, Sparkles, Trash2 } from 'lucide-react'
+import { ArrowDown, ArrowRight, ArrowUp, BookOpen, CheckCircle2, FileUp, ListChecks, Plus, Send, Sparkles, Trash2 } from 'lucide-react'
 import { api } from '../api.js'
 import AIPackages from '../components/AIPackages.jsx'
+import CataloguePanel from '../components/CataloguePanel.jsx'
 import { Button, DataTable, Field, Loading, Panel, StatusBanner, SummaryNote, Tag, WorkspaceHeader } from '../ui.jsx'
 
 export default function ContextPage({ job, onJob, onNav }) {
@@ -81,12 +82,16 @@ export default function ContextPage({ job, onJob, onNav }) {
  *  the documents (approve-before-send); the reviewer edits the table and approves it. */
 function StagesSteps({ job, ctx, hasDocs, by, setBy, pkKey, prepare, send, busy, onChanged }) {
   const pk = ctx.pack || {}
+  const levels = ctx.data_levels                   // no case ID: the export's own Level 2 / 3 labels, when it has them
+  const fromData = () => (levels?.steps || []).map(s => ({ stage: s.stage || (levels.level1?.[0] || 'Process'), step: s.step,
+    description: `From the data: ${s.events.toLocaleString()} labelled events, ${s.hours} h` }))
   const source = pk.proposed ? 'proposed' : 'approved'
   const [rows, setRows] = useState([])
   const [editing, setEditing] = useState(false)
   const [err, setErr] = useState('')
   const [saving, setSaving] = useState(false)
-  useEffect(() => { setRows((pk.proposed || pk.approved || []).map(r => ({ ...r }))); setEditing(Boolean(pk.proposed) || !(pk.approved || []).length) }, [ctx])
+  // with the data's own levels and nothing approved yet, the table starts from them (the documents stay evidence)
+  useEffect(() => { setRows((pk.proposed || ((pk.approved || []).length ? pk.approved : fromData())).map(r => ({ ...r }))); setEditing(Boolean(pk.proposed) || !(pk.approved || []).length) }, [ctx])
   const approved = (pk.approved || []).length > 0
   const set = (i, k, v) => setRows(rs => rs.map((r, j) => j === i ? { ...r, [k]: v } : r))
   async function approve() {
@@ -104,11 +109,18 @@ function StagesSteps({ job, ctx, hasDocs, by, setBy, pkKey, prepare, send, busy,
   return <Panel title={`3 · Stages and steps (${ctx.mode === 'nocase' ? 'required before the analysis' : 'the intended flow'})`}
     subtitle={ctx.mode === 'nocase' ? 'The analysis links every screen to one of these steps, and the map draws them in this order. Propose them from the documents with AI, or type them from the SOP; then approve.'
       : 'On Review steps every activity of the data is linked to one of these steps, and every case is compared with this order. Propose them from the documents with AI, or type them from the SOP; then approve.'}>
+    {levels && <div className={'data-levels' + ((levels.not_approved || []).length && approved ? ' warn' : '')}>
+      <b>This data already has its own process levels</b>
+      <span>{levels.steps.length} Level 3 steps in {new Set(levels.steps.map(s => s.stage)).size} Level 2 stages, on {Math.round(100 * levels.labelled_share)}% of the rows{levels.level1?.length ? ` (Level 1: ${levels.level1.join(', ')})` : ''}. Use them as the stages and steps: every labelled screen is then linked by the data itself, and the map shows one consistent flow. The documents stay here as evidence, separately.</span>
+      {approved && (levels.not_approved || []).length > 0 && <span className="data-levels-warn">{levels.not_approved.length} of the data's steps are not in the approved list ({levels.not_approved.slice(0, 3).join('; ')}{levels.not_approved.length > 3 ? '…' : ''}): they would be drawn outside the approved flow. Edit and use the data's steps.</span>}
+      <span className="input-help">Order: {levels.order_basis === 'numbering' ? 'from the numbers in the names' : levels.order_basis === 'documents' ? 'from your documents (steps matched by name)' : 'suggested from which step people usually do first in a session — without a case ID this is only a hint: check it and move rows up or down'}.</span>
+      {editing && <Button variant="outline" onClick={() => setRows(fromData())}><ListChecks size={15} /> Use the data's stages and steps</Button>}
+    </div>}
     {approved && !editing ? <>
       <div className="done-strip"><CheckCircle2 size={18} /><span>{pk.approved.length} steps approved ({pk.provenance?.label}).</span><Button variant="outline" onClick={() => setEditing(true)}>Edit</Button></div>
       <DataTable rows={pk.approved.map((r, i) => ({ n: i + 1, ...r }))} max={100} columns={[{ key: 'n', label: '#' }, { key: 'stage', label: 'Stage (Level 2)' }, { key: 'step', label: 'Step (Level 3)' }, { key: 'description', label: 'Description' }]} />
     </> : <>
-      {hasDocs && <div className="ai-steps-box">
+      {hasDocs && !levels && <div className="ai-steps-box">
         <div className="button-row"><Button variant="outline" onClick={prepare} loading={busy === 'prepare'}><Sparkles size={15} /> 1. Prepare the AI request</Button>
           <a className="text-button" href="#docs-request">2. Review and approve it below</a>
           <Button variant="outline" onClick={send} loading={busy === 'send'}><Send size={15} /> 3. Send: AI proposes the steps</Button></div>
@@ -117,13 +129,21 @@ function StagesSteps({ job, ctx, hasDocs, by, setBy, pkKey, prepare, send, busy,
       {!rows.length && <SummaryNote warn>No stages and steps yet. {hasDocs ? 'Let the AI propose them (above), or type' : 'Type'} them from the SOP: one row per step, in business order.</SummaryNote>}
       <div className="table-wrap"><table><thead><tr><th>#</th><th>Stage (Level 2)</th><th>Step (Level 3)</th><th>Description</th><th /></tr></thead><tbody>
         {rows.map((r, i) => <tr key={i}><td>{i + 1}</td>{['stage', 'step', 'description'].map(k => <td key={k}><input value={r[k] || ''} onChange={e => set(i, k, e.target.value)} /></td>)}
-          <td><button className="icon-button" onClick={() => setRows(rs => rs.filter((_, j) => j !== i))} aria-label="Remove"><Trash2 size={15} /></button></td></tr>)}</tbody></table></div>
+          <td className="row-actions"><button className="icon-button" disabled={i === 0} onClick={() => setRows(rs => { const n = [...rs]; [n[i - 1], n[i]] = [n[i], n[i - 1]]; return n })} aria-label="Move up"><ArrowUp size={15} /></button>
+            <button className="icon-button" disabled={i === rows.length - 1} onClick={() => setRows(rs => { const n = [...rs]; [n[i + 1], n[i]] = [n[i], n[i + 1]]; return n })} aria-label="Move down"><ArrowDown size={15} /></button>
+            <button className="icon-button" onClick={() => setRows(rs => rs.filter((_, j) => j !== i))} aria-label="Remove"><Trash2 size={15} /></button></td></tr>)}</tbody></table></div>
       <div className="button-row"><Button variant="outline" onClick={() => setRows(rs => [...rs, { stage: rs.at(-1)?.stage || '', step: '', description: '' }])}><Plus size={15} /> Add step</Button>
         <input className="inline-input" value={by} onChange={e => setBy(e.target.value)} placeholder="Approved by (your name)" />
         <Button onClick={approve} loading={saving} disabled={!by.trim() || !rows.some(r => r.step.trim())}><CheckCircle2 size={15} /> Approve stages and steps</Button>
         {approved && <Button variant="outline" onClick={() => { setEditing(false); setRows(pk.approved) }}>Cancel</Button>}</div>
       {err && <StatusBanner onClose={() => setErr('')}>{err}</StatusBanner>}
+      {hasDocs && levels && <details className="plain-details"><summary>Or let the AI propose steps from the documents instead (for data without its own levels)</summary>
+        <div className="ai-steps-box"><div className="button-row"><Button variant="outline" onClick={prepare} loading={busy === 'prepare'}><Sparkles size={15} /> 1. Prepare the AI request</Button>
+          <a className="text-button" href="#docs-request">2. Review and approve it below</a>
+          <Button variant="outline" onClick={send} loading={busy === 'send'}><Send size={15} /> 3. Send: AI proposes the steps</Button></div></div></details>}
       {hasDocs && <div id="docs-request"><AIPackages jobId={job.job_id} kind="docs" refreshKey={pkKey} compact /></div>}
     </>}
+    {ctx.mode === 'nocase' && <details className="plain-details" open={!approved}><summary>Build the process from the data (AI designs Level 2, 3 and 4 from the work it finds)</summary>
+      <CataloguePanel job={job} by={by} setBy={setBy} onChanged={onChanged} /></details>}
   </Panel>
 }

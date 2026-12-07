@@ -42,6 +42,13 @@ KNOWN = {
     "reference.json": ("Evidence", "Intended order and how the cases follow it"),
     "metrics.json": ("Evidence", "Report numbers"), "checks.json": ("Evidence", "Report checks"),
     "narrative.json": ("AI answers", "Report summary"),
+    # Studio
+    "studio_analysis.json": ("Evidence", "Studio analysis: every dashboard's numbers"),
+    "studio_options.json": ("Evidence", "Studio settings and column mapping used"),
+    "studio_intended.json": ("Evidence", "Intended (approved) step order"),
+    "nc_catalogue_ai.json": ("AI answers", "AI-designed stages and steps, and the patterns it classified"),
+    "nc_catalogue_view.json": ("Evidence", "Work patterns and hours per step (Process Map preview)"),
+    "nc_scope.json": ("Evidence", "Rows in scope"), "mode_decision.json": ("Evidence", "Case ID or not: how it was decided"),
 }
 ORDER = ["Reports", "AI answers", "AI requests (JSON sent)", "Evidence", "Other results"]
 

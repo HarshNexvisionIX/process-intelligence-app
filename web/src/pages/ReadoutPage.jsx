@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react'
-import { ArrowDownToLine, Braces, BrainCircuit, Bot, Send, CheckCircle2, Flag, Gauge, ShieldCheck, Sparkles, Target, TriangleAlert } from 'lucide-react'
+import { ArrowDownToLine, Braces, BrainCircuit, Bot, Send, CheckCircle2, Filter, Flag, Gauge, ShieldCheck, Sparkles, Target, TriangleAlert } from 'lucide-react'
 import { api, downloadJson, fileUrl } from '../api.js'
 import AIPackages from '../components/AIPackages.jsx'
 import { Button, DataTable, HorizontalBars, Loading, Panel, StatusBanner, SummaryNote, Tabs, Tag, WorkspaceHeader, colors, fmt } from '../ui.jsx'
@@ -46,6 +46,7 @@ export default function ReadoutPage({ job, onNav }) {
   }, [job.job_id])
   const act = async (name, fn) => { setBusy(name); setError(''); setMsg(''); try { await fn() } catch (e) { setError(e.message) } finally { setBusy('') } }
   const prepare = () => act('prepare', async () => { const r = await api.readoutPrepare(job.job_id); setMsg(r.prepared ? 'The request is prepared below. Nothing was sent.' : `Not prepared: ${(r.blocked || []).map(b => b.why).join('; ')}`); setPkKey(k => k + 1) })
+  const setScope = v => act('scope', async () => { await api.readoutScope(job.job_id, v); await load(); setPkKey(k => k + 1); setMsg(v === 'process' ? 'The evidence now comes from process work only. Prepare, approve and write the readout again.' : 'The evidence now comes from all events. Prepare, approve and write the readout again.') })
   const generate = () => act('generate', async () => { await api.readoutGenerate(job.job_id); await load(); setPkKey(k => k + 1); setMsg('Readout written.') })
   if (!d) return error ? <StatusBanner>{error}</StatusBanner> : <Loading />
   const lookup = Object.fromEntries((d.evidence?.evidence_catalog || []).map(e => [e.id, e]))
@@ -69,6 +70,10 @@ export default function ReadoutPage({ job, onNav }) {
       <div className="privacy-banner"><div className="privacy-icon"><ShieldCheck size={24} /></div><div><h3>Evidence before AI</h3>
         <p>Review the exact restricted JSON below. Source participants, case IDs, application names, titles and activity text are excluded. The model makes one request; the PDF is generated locally without a second model call.</p></div>
         <Tag tone={r ? (d.stale ? 'warning' : 'positive') : 'neutral'}>{r ? (d.stale ? 'evidence changed' : 'readout ready') : 'not written yet'}</Tag></div>
+      {d.split && (d.split.available ? <div className="scope-filter"><Filter size={15} /><span>Evidence from</span>
+        <div className="pill-tabs small">{[['all', 'All events'], ['process', 'Process work only']].map(([v, l]) => <button key={v} className={(d.scope || 'all') === v ? 'active' : ''} disabled={busy === 'scope'} onClick={() => v !== (d.scope || 'all') && setScope(v)}>{l}</button>)}</div>
+        <span className="input-help">Process work = {d.split.basis}. Non-process hours stay visible in one line of the evidence (E03); every other figure comes from the chosen events.</span></div>
+        : <SummaryNote>Process / non-process filter: {d.split.reason}</SummaryNote>)}
       <div className="run-cards">
         <div className="run-card"><div className="run-num">1</div><div><h3>Prepare the request</h3><p>Builds the request from the evidence and checks it with the privacy guard. Nothing is sent.</p>
           <Button variant="outline" onClick={prepare} loading={busy === 'prepare'}><Sparkles size={15} /> Prepare</Button></div></div>

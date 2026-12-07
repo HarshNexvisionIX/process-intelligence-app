@@ -1,0 +1,67 @@
+.discovery-workspace{display:flex;flex-direction:column;gap:20px}
+.discovery-kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}
+.discovery-kpis>div{border:1px solid #d9e6f8;border-radius:12px;background:white;padding:16px;display:flex;flex-direction:column;gap:9px;box-shadow:0 2px 9px #1b4d8b0a}
+.discovery-kpis span{color:#58708c;font-size:12px;font-weight:600}
+.discovery-kpis strong{font-size:25px;color:#155eef;font-weight:800}
+.discovery-alert{border:1px solid #eadcc2;border-radius:10px;background:#fffaf1;padding:12px 14px;display:flex;align-items:flex-start;gap:10px;color:#6f5734;font-size:13px;line-height:1.6}
+.discovery-alert p{margin:0}
+.discovery-alert svg{flex-shrink:0;margin-top:2px}
+.discovery-setup{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.discovery-config{display:flex;flex-direction:column;gap:10px;min-width:0}
+.discovery-config input,.discovery-config select{width:100%}
+.discovery-config .btn{align-self:flex-start;margin-top:auto}
+.discovery-note{display:flex;gap:9px;align-items:center;background:#ecf4ff;border:1px solid #d3e4ff;color:#244879;border-radius:9px;padding:12px;font-size:13px;line-height:1.5}
+.discovery-reviewed{display:flex;gap:8px;align-items:center;color:#0f6c56;font-size:12px;font-weight:700;background:#edf9f6;padding:9px;border-radius:8px}
+.discovery-muted{color:#607994;font-size:12px;padding:12px;background:#f6f9fd;border-radius:8px}
+.discovery-error{border:1px solid #f1bfc4;background:#fff3f4;color:#971c32;padding:12px;border-radius:8px;font-size:13px}
+.discovery-stats{display:flex;gap:10px;flex-wrap:wrap;margin:0 0 10px}
+.discovery-stats>span{border:1px solid #dbe7f7;background:#f8fbff;padding:10px 14px;border-radius:9px;color:#4c617d;font-size:12px}
+.discovery-stats b{font-size:16px;color:#155eef;margin-right:4px}
+.discovery-json{max-height:400px;overflow:auto;font-size:11px}
+.discovery-toolbar{display:flex;justify-content:flex-end;gap:18px;flex-wrap:wrap;margin:12px 0}
+.discovery-toolbar label{display:flex;align-items:center;gap:8px;font-size:12px;color:#405d7b}
+.discovery-toolbar select{width:auto}
+.discovery-step-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin:16px 0}
+.discovery-step-card{border-radius:10px;border:1px solid #d9e6f8;background:#fbfdff;padding:14px}
+.discovery-step-card b{color:#1e4e9e;font-size:14px}
+.discovery-step-card p{font-size:12px;line-height:1.6;color:#47617d;margin:8px 0}
+.discovery-step-card small{color:#7a8fa9;font-size:11px}
+.business-stage.inferred{border-style:dashed;border-color:#6d99df}
+@media(max-width:900px){.discovery-setup{grid-template-columns:1fr}.discovery-kpis{grid-template-columns:repeat(2,1fr)}.discovery-step-grid{grid-template-columns:1fr 1fr}}
+@media(max-width:600px){.discovery-kpis,.discovery-step-grid{grid-template-columns:1fr}}
+
+.discovery-diagnostics summary{cursor:pointer;color:#1f4f92;font-weight:750;font-size:13px;margin:2px 0 10px}
+
+/* v2.11 — rich process definition editor and visible AI step explanations */
+.discovery-config .discovery-context-textarea{display:block;width:100%;min-height:190px;resize:vertical;line-height:1.6;font-size:13px;letter-spacing:.01em;white-space:pre-wrap;border:1px solid #cbdaf0;background:#fbfdff;border-radius:10px;padding:14px 15px;color:#183a62}
+.discovery-config .discovery-context-textarea:focus{border-color:#155eef;outline:3px solid #dbeaff}
+.discovery-context-footer{display:flex;align-items:flex-start;justify-content:space-between;gap:14px}
+.discovery-context-footer .input-help{margin:4px 0 10px;flex:1}
+.discovery-context-count{white-space:nowrap;font-size:11px;font-weight:750;color:#597397;padding:7px 0}
+.business-stage.inferred .business-stage-definition{width:100%;background:#f3f7ff;border-block:1px solid #e2ecfb;padding:11px 12px 12px}
+.business-stage-definition-label{color:#245ab7;font-weight:850;letter-spacing:.45px;text-transform:uppercase;font-size:9px;margin-bottom:5px}
+.business-stage-definition-text{font-size:11px;line-height:17px;color:#344f72;white-space:normal;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:6;line-clamp:6;-webkit-box-orient:vertical;overflow:hidden}
+.business-stage.inferred{border-color:#82a8e7;box-shadow:0 4px 16px #1a54a71c;background:#fff}
+.business-stage.inferred .business-stage-apps{border-top:0;padding-top:9px;padding-bottom:7px}
+@media(max-width:650px){.discovery-context-footer{flex-direction:column;gap:0}.discovery-context-count{align-self:flex-end}}
+
+
+/* v2.13 — SME-editable logical business sequence, distinct from measured movement */
+.discovery-sequence-panel{background:#f7faff;border:1px solid #d2e2fa;border-radius:12px;padding:15px 18px;margin:12px 0 16px}
+.discovery-sequence-heading{display:flex;justify-content:space-between;align-items:start;gap:16px}
+.discovery-sequence-heading strong{font-size:14px;color:#163b78}
+.discovery-sequence-heading p{font-size:12px;line-height:1.55;color:#4e6785;margin:5px 0 10px}
+.discovery-sequence-steps{display:flex;flex-wrap:wrap;gap:8px;padding:0;margin:4px 0 10px;list-style:none}
+.discovery-sequence-steps li{display:flex;align-items:center;gap:8px;background:#fff;border:1px solid #d9e6fa;border-radius:8px;padding:7px 8px;max-width:100%}
+.discovery-sequence-number{width:24px;height:24px;min-width:24px;border-radius:6px;background:#155eef;color:white;display:inline-flex;align-items:center;justify-content:center;font-weight:750;font-size:12px}
+.discovery-sequence-name{font-size:12px;font-weight:650;color:#173963;min-width:90px;max-width:220px;overflow-wrap:anywhere}
+.discovery-sequence-actions{display:flex;gap:3px;margin-left:auto}
+.discovery-sequence-actions button{border:1px solid #d7e3f5;background:white;border-radius:6px;width:28px;height:28px;display:grid;place-items:center;color:#2558a8;cursor:pointer}
+.discovery-sequence-actions button:disabled{opacity:.28;cursor:not-allowed}
+.discovery-sequence-actions button:hover:not(:disabled){background:#ebf3ff;border-color:#94b8f2}
+@media(max-width:640px){.discovery-sequence-heading{flex-direction:column}.discovery-sequence-name{max-width:175px}}
+.intended-order-panel{margin-top:16px}
+.intended-approve-row{display:flex;gap:12px;align-items:center;margin-top:12px;flex-wrap:wrap}
+.intended-approve-row input{max-width:260px}
+.discovery-ready{align-items:center;flex-wrap:wrap}
+.discovery-ready p{flex:1;min-width:280px}

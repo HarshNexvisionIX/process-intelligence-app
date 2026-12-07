@@ -51,8 +51,21 @@ Return valid complete compact JSON; no markdown. Never disclose any identities."
 
 # ... its StageExplanationResult schema (Gemini response_schema in ProcessLens), plus one list for the measured
 # Level 4 activities this app already has.
+# The answer starts with ONE clear sentence a business owner can read on its own (step_summary), backed by 2-4
+# facts taken from the payload (summary_evidence); the rest is the detail behind it.
+SUMMARY_RULES = """FIRST write step_summary: ONE plain-English sentence (at most 40 words) a business owner
+understands without the data: WHAT work is done in this step (a verb + the business object, e.g. "check the
+candidate's vetting record", "match invoices to purchase orders"), WHERE (name the main application and the screens
+or actions from the payload), and HOW MUCH (hours, people or cases from step_facts). Use the real names in the
+payload; never write filler such as "various", "interactions", "users perform", "tasks related to", "a range of".
+If the data cannot tell what the work is, say exactly what it shows (screens and time) and that the purpose needs
+confirming. THEN give summary_evidence: 2-4 facts that prove the sentence, each one point in plain words plus the
+exact supporting data from the payload (application, screen, action, events, hours, people)."""
+
 OUTPUT_SCHEMA = """Return ONE JSON object with exactly these keys (StageExplanationResult):
-{"stage_business_summary": "...",
+{"step_summary": "one specific sentence (see the rules above)",
+ "summary_evidence": [{"point": "a plain-words fact behind the summary", "data": "application · screen · action: N events, X h (from the payload)"}],
+ "stage_business_summary": "...",
  "key_work_patterns": [{"title": "...", "business_meaning": "...", "application_roles": "...", "evidence_patterns": "..."}],
  "proposed_level4_steps": [{"name": "...", "rationale": "...", "supporting_evidence": "..."}],
  "possible_friction_points": ["..."],
@@ -62,7 +75,7 @@ OUTPUT_SCHEMA = """Return ONE JSON object with exactly these keys (StageExplanat
  "level4_summaries": [{"activity": "<exactly one name from level4_activities>", "summary": "one or two short sentences: what the people do in it and why", "evidence_patterns": "..."}]}
 Write one level4_summaries item for EVERY entry of level4_activities (none if that list is empty)."""
 
-SYSTEM = STAGE_SYSTEM + "\n\n" + OUTPUT_SCHEMA
+SYSTEM = STAGE_SYSTEM + "\n\n" + SUMMARY_RULES + "\n\n" + OUTPUT_SCHEMA
 USER_LINE = "Explain the business work within this one observed stage, and propose optional Level 4 labels:"
 
 
@@ -79,8 +92,9 @@ def _load(folder: Path, name: str, default=None):
 
 
 def _h(sec) -> str:
-    from app.core.fmt import duration
-    return duration(float(sec or 0) / 3600.0)
+    """Work time in hours, as the Process Map shows it (a calendar unit such as "2.2 weeks" misreads as elapsed time)."""
+    h = float(sec or 0) / 3600.0
+    return f"{h * 60:.0f} min" if h < 1 else f"{h:,.1f} h"
 
 
 def _pct(x) -> str:
@@ -88,9 +102,31 @@ def _pct(x) -> str:
 
 
 # ----------------------------------------------------------------------------- no case ID
+_EVENTS: dict[str, tuple[str, pd.DataFrame]] = {}
+_COLS = ["eid", "step", "activity", "app_label", "screen_clean", "action_clean", "actor", "sec"]
+
+
 def _nocase_events(folder: Path, step: str) -> pd.DataFrame:
+    """The events of one step. All events of the dataset are read once and kept (only the columns used here) while
+    the run's results do not change: opening another step, or preparing its AI request, then takes a moment
+    instead of re-reading millions of rows (a dozen seconds on a large file)."""
+    import json as _json
+    from app.core.config import settings
     from app.nocase.engine.measures import events_frame
-    ev, _basis = events_frame(folder)
+    folder = Path(folder)
+    key = "|".join([str((folder / n).stat().st_mtime_ns) if (folder / n).exists() else "-"
+                    for n in ("nc_events_clean.parquet", "nc_measures.json", "nc_assignments.parquet")]
+                   + [_json.dumps(settings().get("nocase"), sort_keys=True, default=str)])
+    got = _EVENTS.get(str(folder))
+    if not got or got[0] != key:
+        from app.api.server import _HEAVY            # one heavy computation at a time in the app (memory)
+        with _HEAVY:
+            got = _EVENTS.get(str(folder))
+            if not got or got[0] != key:
+                ev, _basis = events_frame(folder)
+                _EVENTS.clear()                      # one dataset kept at a time
+                _EVENTS[str(folder)] = got = (key, ev[[c for c in _COLS if c in ev.columns]].copy())
+    ev = got[1]
     return ev[ev["step"] == step].copy()
 
 
@@ -126,7 +162,22 @@ def level4_nocase(folder: Path, step: str) -> dict:
                     "work_type": ts.get("work_type"), "median_per_run_s": ts.get("median_per_run_s"),
                     "place": place, "summary": summary})
     out.sort(key=lambda x: -x["hours"])
-    return {"activities": out, "note": None}
+    return {"activities": out, "note": None, "step_summary": _local_summary(step, ev, out)}
+
+
+def _local_summary(step: str, ev: pd.DataFrame, acts: list[dict]) -> str | None:
+    """One sentence about the step written by code from the measured numbers (shown until an AI summary exists)."""
+    if ev.empty or not acts:
+        return None
+    people = int(ev["actor"].nunique()) if "actor" in ev else 0
+    apps = ev.groupby("app_label")["sec"].sum().sort_values(ascending=False)
+    top_app = next((a for a in apps.index if isinstance(a, str)), None)
+    a = acts[0]
+    text = (f"{step} takes {_h(ev['sec'].sum())} of recorded work by {people} {'person' if people == 1 else 'people'}"
+            + (f", mostly in {top_app} ({_pct(apps.iloc[0] / (apps.sum() or 1))} of the time)" if top_app else "")
+            + f"; the biggest part is “{a['activity']}” ({_pct(a['share'])} of the step's time"
+            + (f", on {a['screens'][0]}" if a.get("screens") else "") + ").")
+    return text
 
 
 # ----------------------------------------------------------------------------- case ID
@@ -140,12 +191,39 @@ def _case_events(folder: Path, activity: str) -> pd.DataFrame:
     res = "resource" if "resource" in cols else "NULL"
     end = "ts_end" if "ts_end" in cols else "NULL"
     act = "active_s" if "active_s" in cols else "NULL"
-    return con.execute(f"""SELECT case_id, activity, ts_start, {end} AS ts_end, CAST({res} AS VARCHAR) AS resource,
-                                  CAST({app} AS VARCHAR) AS application, {act} AS active_s
-                           FROM read_parquet({sql_literal(p.as_posix())}) WHERE activity = ?""", [activity]).df()
+    row = "src_row" if "src_row" in cols else "NULL"
+    sel = (f"""SELECT case_id, activity, ts_start, {end} AS ts_end, CAST({res} AS VARCHAR) AS resource,
+                      CAST({app} AS VARCHAR) AS application, {act} AS active_s, {row} AS src_row
+               FROM read_parquet({sql_literal(p.as_posix())})""")
+    # a Studio job: the events of the step as its Process Map puts them in the step (the map's own stage per event),
+    # so the explanation states the same events and hours as the node it explains
+    st = folder / "studio_events.parquet"
+    if row != "NULL" and st.exists():
+        try:
+            s = pd.read_parquet(st, columns=["ord", "stage"])
+            stage = s["stage"].astype("string")
+            ords = s.loc[(stage == activity) | stage.str.endswith(" / " + activity).fillna(False), ["ord"]]
+            if len(ords):
+                con.register("step_ords", ords)
+                got = con.execute(f"{sel} WHERE src_row IN (SELECT ord FROM step_ords)").df()
+                if len(got):
+                    return got
+        except Exception:  # noqa: BLE001 - no stage per event (older job): the engine's own activity
+            pass
+    return con.execute(f"{sel} WHERE activity = ?", [activity]).df()
 
 
-def _event_seconds(df: pd.DataFrame) -> pd.Series:
+def _event_seconds(df: pd.DataFrame, folder: Path | None = None) -> pd.Series:
+    # a Studio job (app/api/studio.py): the seconds its screens show for each event (same rule everywhere)
+    st = Path(folder) / "studio_events.parquet" if folder else None
+    if st is not None and st.exists() and "src_row" in df.columns and df["src_row"].notna().any():
+        try:
+            s = pd.read_parquet(st, columns=["ord", "hours"])
+            got = df["src_row"].map(dict(zip(s["ord"], s["hours"] * 3600.0)))
+            if got.notna().any():
+                return got.fillna(0.0)
+        except Exception:  # noqa: BLE001 - fall back to the engine's own seconds
+            pass
     sec = pd.to_numeric(df.get("active_s"), errors="coerce")
     dur = (pd.to_datetime(df["ts_end"]) - pd.to_datetime(df["ts_start"])).dt.total_seconds().clip(lower=0)
     return sec.fillna(dur).fillna(0)
@@ -163,7 +241,7 @@ def case_step(folder: Path, step: str) -> dict:
     after = sorted([e for e in edges if e.get("src") == step and e.get("dst") != step], key=lambda e: -int(e.get("count") or 0))
     rw = next((r for r in ((mi.get("rework") or {}).get("data") or {}).get("activities", []) if r.get("activity") == step), None)
     df = _case_events(folder, step)
-    sec = _event_seconds(df) if len(df) else pd.Series(dtype=float)
+    sec = _event_seconds(df, folder) if len(df) else pd.Series(dtype=float)
     apps = (df.assign(sec=sec).groupby("application")["sec"].agg(["size", "sum"]).sort_values("size", ascending=False)
             if len(df) else pd.DataFrame())
     total_cases = int(((mi.get("kpis") or {}).get("data") or {}).get("cases") or 0)
@@ -302,7 +380,7 @@ def _patterns_case(folder: Path, step: str) -> tuple[list[dict], list[dict], dic
     from app.core import level4 as l4
     from app.core.narrative import payload_mask
     df = _case_events(folder, step)
-    sec = _event_seconds(df) if len(df) else pd.Series(dtype=float)
+    sec = _event_seconds(df, folder) if len(df) else pd.Series(dtype=float)
     df = df.assign(sec=sec)
     apps = (df.groupby("application", dropna=False, as_index=False).agg(events=("case_id", "size"), sec=("sec", "sum"))
             .sort_values(["sec", "events"], ascending=False)) if len(df) else pd.DataFrame(columns=["application", "events", "sec"])
@@ -331,7 +409,7 @@ def _patterns_case(folder: Path, step: str) -> tuple[list[dict], list[dict], dic
     return pats, app_rows, summ
 
 
-def payload(folder: Path, job: dict, step: str, budget: str = "compact") -> dict:
+def payload(folder: Path, job: dict, step: str, budget: str = "compact", apply_edits: bool = True) -> dict:
     """ProcessLens's stage-explanation JSON for one step (+ level4_activities)."""
     from app.api.ai_summary import estimate_tokens
     if budget not in BUDGETS:
@@ -352,6 +430,7 @@ def payload(folder: Path, job: dict, step: str, budget: str = "compact") -> dict
         "privacy_mode": "redacted",
         "duration_method": str(basis or "unknown"),
         "stage_summary": summ,
+        "step_facts": _step_facts(folder, step, nocase, summ),
         "applications": app_rows,
         "activity_title_patterns": [],
         "coverage": {},
@@ -379,7 +458,60 @@ def payload(folder: Path, job: dict, step: str, budget: str = "compact") -> dict
                        "events_total": summ["events"],
                        "pattern_event_coverage_pct": round(100 * represented / summ["events"], 1),
                        "selection_profile": budget, "approx_max_input_tokens": max_tokens}
+    if apply_edits:                           # the reviewer's hand edits of this JSON (app/api/ai_edits.py)
+        from app.api import ai_edits
+        return ai_edits.apply(folder, ai_edits.key("stage", step, budget), out)
     return out
+
+
+def _top(df: pd.DataFrame, col: str, n: int) -> list[dict]:
+    """The most used values of one column (cleaned screens or clicks), by time then events, with their share."""
+    if df.empty or col not in df:
+        return []
+    d = df[df[col].notna() & df[col].astype(str).str.strip().ne("")]
+    if d.empty:
+        return []
+    g = d.groupby(col).agg(events=(col, "size"), sec=("sec", "sum")).sort_values(["sec", "events"], ascending=False)
+    total = float(df["sec"].sum()) or 0.0
+    return [{"name": str(k), "events": int(r.events), "hours": round(float(r.sec) / 3600, 3),
+             "share_of_step_time": round(float(r.sec) / total, 3) if total else None} for k, r in g.head(n).iterrows()]
+
+
+def _step_facts(folder: Path, step: str, nocase: bool, summ: dict) -> dict:
+    """The plain facts of the step a summary sentence is built on: size, people, its place among all steps, and
+    the main screens and clicks (cleaned, aggregated)."""
+    from app.core.narrative import payload_mask
+    out = {"events": summ.get("events"), "hours": summ.get("hours")}
+    try:
+        if nocase:
+            ev = _nocase_events(folder, step)
+            out["people"] = int(ev["actor"].nunique()) if "actor" in ev else None
+            allev = _EVENTS.get(str(Path(folder)), (None, pd.DataFrame()))[1]
+            tot = float(allev.loc[allev["step"].notna(), "sec"].sum()) if len(allev) else 0.0
+            out["share_of_all_process_hours"] = round(float(ev["sec"].sum()) / tot, 3) if tot else None
+            out["main_screens"] = _top(ev, "screen_clean", 6)
+            out["main_actions"] = _top(ev, "action_clean", 8)
+            fl = _load(folder, "nc_flow.json", {}) or {}
+            edges = fl.get("spine") or fl.get("edges") or []   # the agreed order first
+            out["usually_after"] = [e.get("src") for e in sorted((e for e in edges if e.get("dst") == step and e.get("src") != step),
+                                                                  key=lambda e: -float(e.get("count") or e.get("weight") or 0))[:2]]
+            out["usually_before"] = [e.get("dst") for e in sorted((e for e in edges if e.get("src") == step and e.get("dst") != step),
+                                                                   key=lambda e: -float(e.get("count") or e.get("weight") or 0))[:2]]
+        else:
+            cs = case_step(folder, step)
+            out.update({"cases": cs.get("cases"), "share_of_cases": cs.get("case_share"), "people": cs.get("people"),
+                        "median_processing_h": cs.get("median_processing_h"),
+                        "usually_after": [b["from"] for b in cs.get("before", [])[:2]],
+                        "usually_before": [a["to"] for a in cs.get("after", [])[:2]]})
+            a = _step_actions(folder, step)
+            if len(a):
+                a = a.assign(screen=a["screen"].map(lambda x: payload_mask(str(x)) if pd.notna(x) else None),
+                             action=a["action"].map(lambda x: payload_mask(str(x)) if pd.notna(x) else None))
+                out["main_screens"] = _top(a, "screen", 6)
+                out["main_actions"] = _top(a, "action", 8)
+    except Exception:  # noqa: BLE001 - facts are a help to the summary, never a failure
+        pass
+    return {k: v for k, v in out.items() if v not in (None, [], "")}
 
 
 def messages(p: dict) -> list[dict]:
@@ -391,6 +523,15 @@ def check(report, p: dict) -> list[str]:
     if not isinstance(report, dict):
         return ["the answer is not one JSON object"]
     errs = []
+    sm = str(report.get("step_summary") or "").strip()
+    if not sm:
+        errs.append("'step_summary' is missing: one specific sentence first")
+    elif len(sm.split()) > 60:
+        errs.append("'step_summary' must be ONE sentence of at most 40 words")
+    ev = report.get("summary_evidence")
+    if not isinstance(ev, list) or not 1 <= len(ev) <= 5 or any(
+            not isinstance(x, dict) or not str(x.get("point") or "").strip() or not str(x.get("data") or "").strip() for x in ev):
+        errs.append("'summary_evidence' needs 2-4 items, each with 'point' and 'data'")
     for k in ("stage_business_summary", "confidence", "evidence_limitations"):
         if not str(report.get(k) or "").strip():
             errs.append(f"'{k}' is missing")
@@ -423,10 +564,62 @@ def check(report, p: dict) -> list[str]:
     return errs[:20]
 
 
+def _names(p: dict) -> set[str]:
+    """Application, screen and click names of the payload (the words a specific summary uses)."""
+    out = set()
+    f = p.get("step_facts") or {}
+    for x in (f.get("main_screens") or []) + (f.get("main_actions") or []):
+        out.add(str(x.get("name") or ""))
+    for x in p.get("applications") or []:
+        out.add(str(x.get("application") or ""))
+    for x in p.get("activity_title_patterns") or []:
+        out.update(str(x.get(k) or "") for k in ("application", "activity_alias", "screen_title"))
+    out.update(str(a.get("activity") or "") for a in p.get("level4_activities") or [])
+    return {n.strip().lower() for n in out if len(n.strip()) >= 3 and not n.startswith("(")}
+
+
+SOFT = "(wording) "     # a style problem: asked once to fix; never a reason to lose a usable answer
+
+
+def style_problems(report: dict, p: dict) -> list[str]:
+    """Vague summaries: filler words, no real name from the data, no number. Sent back once to be made specific."""
+    import re
+    from app.core.config import settings
+    sm = str(report.get("step_summary") or "")
+    low = sm.lower()
+    errs = []
+    vague = [v for v in settings()["ai"].get("vague_phrases") or [] if re.search(r"(?<![a-z])" + re.escape(v.lower()) + r"(?![a-z])", low)]
+    if vague:
+        errs.append(SOFT + "step_summary is vague: replace " + ", ".join(f'"{v}"' for v in vague[:5])
+                    + " with the actual work, screens and actions from the payload")
+    names = _names(p)
+    if names and not any(n in low for n in names):
+        errs.append(SOFT + "step_summary must name at least one real application, screen or action from the payload")
+    if not re.search(r"\d", sm):
+        errs.append(SOFT + "step_summary must include one number from step_facts (hours, people or cases)")
+    return errs
+
+
+def checker(p: dict):
+    """The check for the gateway: the first answer must also be specific (style_problems); the retry is held to the
+    structure only, so a usable answer is never thrown away for its wording."""
+    calls = {"n": 0}
+
+    def run(report) -> list[str]:
+        calls["n"] += 1
+        errs = check(report, p)
+        if calls["n"] == 1 and isinstance(report, dict):
+            errs += style_problems(report, p)
+        return errs
+    return run
+
+
 def retry_messages(p: dict, previous: str, problems: list[str]) -> list[dict]:
     names = "\n".join(f"- {a['activity']}" for a in p.get("level4_activities") or []) or "(none)"
+    from app.api.ai_summary import to_json
+    facts = to_json({"step_facts": p.get("step_facts"), "applications": (p.get("applications") or [])[:6]})
     return [{"role": "system", "content": SYSTEM},
-            {"role": "user", "content": f"Step: {p.get('stage')}\nlevel4_activities:\n{names}\n\nYour previous answer:\n"
+            {"role": "user", "content": f"Step: {p.get('stage')}\nFacts: {facts}\nlevel4_activities:\n{names}\n\nYour previous answer:\n"
                                         + str(previous)[:12000] + "\n\nIt broke these rules:\n- " + "\n- ".join(problems[:15])
                                         + "\nReturn the whole corrected JSON object only; keep what was right."}]
 

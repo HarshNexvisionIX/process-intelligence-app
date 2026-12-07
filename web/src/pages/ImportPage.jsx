@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react'
-import { AppWindow, ArrowDownToLine, ArrowRight, CheckCircle2, Database, FileUp, GitBranch, Save, ShieldCheck, Sparkles, Upload, Workflow } from 'lucide-react'
+import { AppWindow, ArrowDownToLine, ArrowRight, CheckCircle2, Database, FileUp, Filter, GitBranch, Plus, Save, ShieldCheck, Sparkles, Trash2, Upload, Workflow } from 'lucide-react'
 import { api } from '../api.js'
 import { Button, DataTable, Field, Loading, Panel, StatusBanner, SummaryNote, Tag, WorkspaceHeader, fmt } from '../ui.jsx'
 
@@ -99,7 +99,7 @@ function AppNamesPanel({ job, column, title, user, hintLabel }) {
   const fileRef = useRef(null)
   const load = (first = false) => api.appNames(job.job_id, column, title, user).then(r => { setD(r); setRows(r.masked.map(x => ({ ...x }))); if (first) setOpen(r.summary.mapped < r.summary.masked) }).catch(e => setError(e.message))
   useEffect(() => { setD(null); setMsg(''); setPreview(null); if (column) load(true) }, [job.job_id, column, title, user])
-  if (!column || !d || !d.summary.masked) return null           // nothing masked: nothing to ask
+  if (!column || !d || !d.summary.ask) return null              // nothing (meaningful) masked and unnamed: nothing to ask
   const s = d.summary
   const left = rows.filter(r => !String(r.real_name || '').trim()).length
   const set = (i, k, v) => setRows(rs => rs.map((r, j) => j === i ? { ...r, [k]: v } : r))
@@ -129,19 +129,73 @@ function AppNamesPanel({ job, column, title, user, hintLabel }) {
   </div>
 }
 
+/** Which rows to analyse: rules on any column ("keep only these values" or "leave out these values"), e.g. keep only
+ *  is_process = 1, or only the rows whose Process Level 1 is filled. Sent as keep_rows_where / drop_rows_where. */
+const FLAG_NAMES = /^(is_?process|process_?flag|in_?scope|l1|level[ _]?1.*|process[ _]?level[ _]?1.*|process[ _]?name)$/i
+function toWhere(rules) {
+  const keep = {}, drop = {}
+  for (const r of rules) if (r.column && r.values.length) (r.mode === 'drop' ? drop : keep)[r.column] = r.values
+  return { keep_rows_where: keep, drop_rows_where: drop }
+}
+function RowFilter({ job, names, rules, setRules }) {
+  const [vals, setVals] = useState({})
+  const [q, setQ] = useState({})
+  const load = c => { if (c && !vals[c]) api.columnValues(job.job_id, c).then(r => setVals(v => ({ ...v, [c]: r }))).catch(e => setVals(v => ({ ...v, [c]: { error: e.message || 'Could not read the values.' } }))) }
+  useEffect(() => { rules.forEach(r => load(r.column)) }, [rules.map(r => r.column).join('|')])
+  const hint = names.find(n => FLAG_NAMES.test(n.trim()))
+  const set = (i, patch) => setRules(rs => rs.map((r, k) => k === i ? { ...r, ...patch } : r))
+  const add = (column = '') => setRules(rs => [...rs, { column, mode: 'keep', values: [] }])
+  return <div className="row-filter">
+    <div className="row-filter-head"><Filter size={16} /><div><b>Rows to analyse</b>
+      <span>Optional. Keep only some rows (e.g. only the process rows, one team, one application) or leave some out. Rows left out are counted and reported, never lost silently.</span></div></div>
+    {rules.map((r, i) => {
+      const v = vals[r.column]; const term = (q[i] || '').toLowerCase()
+      const shown = (v?.values || []).filter(x => !term || String(x.value).toLowerCase().includes(term))
+      const picked = new Set(r.values)
+      const rowsPicked = (v?.values || []).filter(x => picked.has(x.value)).reduce((s, x) => s + x.rows, 0)
+      return <div className="row-filter-rule" key={i}>
+        <div className="inline-form">
+          <Field label="Column"><select value={r.column} onChange={e => set(i, { column: e.target.value, values: [] })}><option value="">— choose —</option>{names.map(n => <option key={n}>{n}</option>)}</select></Field>
+          <Field label="Rule"><select value={r.mode} onChange={e => set(i, { mode: e.target.value })}><option value="keep">Keep only rows with the ticked values</option><option value="drop">Leave out rows with the ticked values</option></select></Field>
+          <button className="text-button" onClick={() => setRules(rs => rs.filter((_, k) => k !== i))}><Trash2 size={14} /> Remove</button>
+        </div>
+        {r.column && !v && <Loading>Reading the values…</Loading>}
+        {v?.error && <StatusBanner>{v.error.includes('Not Found') ? 'The app is still running the old version: close it and start Start_Web_UI.bat again.' : v.error}</StatusBanner>}
+        {v && !v.error && <>
+          <div className="row-filter-tools">
+            {v.distinct > 12 && <input placeholder="Search values…" value={q[i] || ''} onChange={e => setQ(s => ({ ...s, [i]: e.target.value }))} />}
+            <button className="text-button" onClick={() => set(i, { values: [...new Set([...r.values, ...shown.map(x => x.value)])] })}>Tick all shown</button>
+            <button className="text-button" onClick={() => set(i, { values: [] })}>Clear</button>
+            <span className="input-help">{fmt(v.distinct)} values{v.truncated ? ` (the ${fmt(v.values.length)} most frequent are listed)` : ''} · ticked: {fmt(rowsPicked)} of {fmt(v.rows)} rows → {r.mode === 'drop' ? `${fmt(v.rows - rowsPicked)} kept` : `${fmt(rowsPicked)} kept`}</span>
+          </div>
+          <div className="row-filter-values">{shown.slice(0, 200).map(x => <label key={x.value} className="checkbox-row">
+            <input type="checkbox" checked={picked.has(x.value)} onChange={e => set(i, { values: e.target.checked ? [...r.values, x.value] : r.values.filter(y => y !== x.value) })} />
+            <span>{x.value === '' ? <i>(blank)</i> : x.value} <small>{fmt(x.rows)}</small></span></label>)}</div>
+        </>}
+      </div>
+    })}
+    <div className="button-row">
+      <Button variant="outline" onClick={() => add()}><Plus size={15} /> Add a row filter</Button>
+      {hint && !rules.some(r => r.column === hint) && <Button variant="outline" onClick={() => add(hint)}><Filter size={15} /> Filter on “{hint}” (process rows)</Button>}
+    </div>
+    {rules.some(r => r.column && !r.values.length) && <p className="input-help">A rule without ticked values is ignored.</p>}
+  </div>
+}
+
 function NocaseForm({ prof, job, onDone }) {
   const sug = prof.nocase.suggested || {}
   const [cols, setCols] = useState(() => Object.fromEntries(prof.nocase.standard_columns.map(k => [k, sug[k] || ''])))
   const [fmtTs, setFmtTs] = useState('detect')
   const [tz, setTz] = useState('UTC')
   const [cls, setCls] = useState(job.dataset_class || 'client')
-  const [more, setMore] = useState(false)
+  const [more, setMore] = useState(() => NC_MORE.some(k => sug[k]))   // open when levels, wait time or run IDs were found
+  const [rules, setRules] = useState([])
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const names = prof.columns.map(c => c.name)
   async function convert() {
     setBusy(true); setError('')
-    try { const r = await api.convertNocase(job.job_id, { columns: cols, ts_format: fmtTs, timezone: tz, dataset_class: cls }); onDone(r) }
+    try { const r = await api.convertNocase(job.job_id, { columns: cols, ts_format: fmtTs, timezone: tz, dataset_class: cls, ...toWhere(rules) }); onDone(r) }
     catch (e) { setError(e.message) } finally { setBusy(false) }
   }
   const sel = k => <Field key={k} label={`${k}${k === 'ts' ? ' *' : ''}`} help={prof.nocase.help[k]}>
@@ -152,6 +206,7 @@ function NocaseForm({ prof, job, onDone }) {
     <button className="text-button" onClick={() => setMore(m => !m)}>{more ? 'Hide' : 'Show'} more columns (levels, wait time, run and session IDs)</button>
     {more && <div className="mapping-grid" style={{ marginTop: 12 }}>{NC_MORE.map(sel)}</div>}
     <AppNamesPanel job={job} column={cols.app} title={cols.screen} user={cols.actor} hintLabel="Example screens" />
+    <RowFilter job={job} names={names} rules={rules} setRules={setRules} />
     <div className="mapping-grid" style={{ marginTop: 18 }}>
       <Field label="Time format"><select value={fmtTs} onChange={e => setFmtTs(e.target.value)}>{prof.nocase.time_formats.map(f => <option key={f}>{f}</option>)}</select></Field>
       <Field label="Timezone of times without an offset"><select value={tz} onChange={e => setTz(e.target.value)}>{TZ.map(t => <option key={t}>{t}</option>)}</select></Field>
@@ -169,6 +224,7 @@ function CaseForm({ prof, job, onDone }) {
   const [tz, setTz] = useState('UTC')
   // Click-level rows (an Action / Level 4 column): one Level 3 step is many rows in a row -> merge them into one run
   const [opts, setOpts] = useState({ drop_missing_case: false, drop_missing_activity: false, merge_repeats: !!s.action?.column })
+  const [rules, setRules] = useState([])
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [checks, setChecks] = useState(null)
@@ -176,7 +232,7 @@ function CaseForm({ prof, job, onDone }) {
   const levels = s.activity?.reasons?.some(r => /process levels/.test(r))
   async function convert() {
     setBusy(true); setError('')
-    try { const r = await api.convertCase(job.job_id, { mapping: map, timezone: tz, ...opts }); setChecks(r.checks); onDone(r) }
+    try { const r = await api.convertCase(job.job_id, { mapping: map, timezone: tz, ...opts, ...toWhere(rules) }); setChecks(r.checks); onDone(r) }
     catch (e) { setError(e.message) } finally { setBusy(false) }
   }
   return <Panel title="Map the columns (case ID)" subtitle="Case ID, activity and timestamp are required. Each suggestion shows its confidence. For a derived case ID (from text, sessions, a records export) use the classic app's Import page.">
@@ -185,6 +241,7 @@ function CaseForm({ prof, job, onDone }) {
       help={s[r]?.column && map[r] === s[r].column ? `${Math.round(100 * s[r].confidence)}% · ${(s[r].reasons || []).join('; ')}` : null}>
       <select value={map[r] || ''} onChange={e => setMap(m => ({ ...m, [r]: e.target.value }))}><option value="">— none —</option>{names.map(n => <option key={n}>{n}</option>)}</select></Field>)}</div>
     <AppNamesPanel job={job} column={map.application} title={map.window_title || map.activity} user={map.resource} hintLabel={map.window_title ? 'Example window titles' : 'Example activities'} />
+    <RowFilter job={job} names={names} rules={rules} setRules={setRules} />
     <div className="mapping-grid" style={{ marginTop: 16 }}>
       <Field label="Timezone the times were recorded in"><select value={tz} onChange={e => setTz(e.target.value)}>{TZ.map(t => <option key={t}>{t}</option>)}</select></Field>
     </div>

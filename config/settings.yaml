@@ -2,6 +2,7 @@
 # so thresholds can be tuned without changing code.
 
 ingest:
+  fill_missing_activity: true     # case ID mode: an event with no activity takes the one of the nearest labelled event of its case
   exact_distinct_max_rows: 5000000   # page 1 counts distinct values exactly below this many rows (else "about N")
   # Rows sampled to profile columns and suggest a mapping.
   # Profiling the full file is unnecessary and slow at 10M+ rows.
@@ -181,6 +182,13 @@ ai:
   banned_causal_phrases: ["caused by", "because of", "due to", "leads to", "results in", "the reason is"]
   # Filler phrases that hide the measure ("as indicated by 4.2 h"): rejected, as is any "< 1 min".
   banned_filler_phrases: ["as indicated by", "reflected by", "captured by", "shown by"]
+  # Vague wording that tells a business owner nothing; an AI summary using it is sent back once to be made specific
+  # (step explanation and readout). Matched case-insensitively as whole phrases.
+  vague_phrases: ["various", "interactions", "users perform", "users engage", "tasks related to", "related activities",
+                  "a range of", "a variety of", "several activities", "general tasks", "different tasks",
+                  "multiple applications", "engage with", "leverage", "utilize", "it appears that", "overall,",
+                  "plays a key role", "plays a crucial role", "streamline", "streamlining", "enhance efficiency", "optimize processes",
+                  "it is important", "in conclusion"]
   # Every placeholder must sit in a sentence with one of these words (what the number measures).
   measure_words: [case, cases, hour, hours, h, time, share, shares, run, runs, event, events, step, steps,
                   switch, switches, wait, waits, waiting, median, percent, takes, take, took, spend, spent, covers,
@@ -214,15 +222,24 @@ ai:
     nc_readout:         [ollama_local, vllm_private, gemini, groq, cerebras, openrouter]   # AI readout (web UI)
     nc_process_map:     [ollama_local, vllm_private, gemini, groq, cerebras, openrouter]   # AI-enhanced conceptual map (web UI)
     nc_stage_explain:   [ollama_local, vllm_private, gemini, groq, cerebras, openrouter]   # explain one step + Level 4 summaries (web UI)
+    nc_discover_steps:  [ollama_local, vllm_private, gemini, cerebras, groq, openrouter]   # name the groups found in the data (web UI)
+    nc_design_process:  [ollama_local, vllm_private, gemini, cerebras, groq, openrouter]   # design Level 2/3/4 from the work catalogue (web UI)
+    nc_classify_patterns: [ollama_local, vllm_private, gemini, cerebras, groq, openrouter] # classify more work patterns (web UI)
   max_wait_seconds: 20          # wait at most this long for a rate limit (Retry-After) before the next provider
+  window_wait_seconds: 60       # wait at most this long for a provider's own per-minute window (rpm / tpm) to free up
   # Client datasets (page 1, the default) use only providers with `private: true` in ai_providers.yaml.
   # true = let client datasets use the other providers too (the sidebar shows a warning).
   allow_external_for_client: false
+  server_error_retries: 3       # on 5xx (busy / overloaded) or a timeout: retry this often, waiting 2, 4, 8 ... s
   rate_limit_retries: 2         # on 429: retry this often with backoff (Retry-After, else 2, 4 ... s) before moving on
   # Seconds between two calls to the same provider (Level 4 makes one call per step): stays under per-minute limits.
   pace_seconds: {default: 2, groq: 3, cerebras: 3, gemini: 4}
   max_output_tokens: 2000       # counted in the budget check of every request
+  task_max_output_tokens:       # a larger answer budget for long answers (reasoning models think inside it)
+    nc_readout: 4500
+    nc_stage_explain: 3500    # reasoning models think inside the answer budget
   chunk_share: 0.6              # long documents: chunk = min(context, tokens per minute) x this share
+  request_share: 0.9            # catalogue requests: at most (smallest usable provider's context or tokens per minute - answer) x this
 
 # Application mapping (page 1): give masked application values their real names.
 apps:
@@ -231,9 +248,32 @@ apps:
     - "[0-9a-fA-F]{16,}"                                                    # hex hashes (MD5, SHA...)
     - "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"  # UUIDs
     - "[^A-Za-z]*"                                                          # no letters at all
+    - "(?i)unnamed app\\s*\\d*"                                            # already masked upstream ("Unnamed app 3")
   categories: [HR system, Ticketing, ERP, Email, Spreadsheet, Document, Browser, File system, Chat,
                Security/vetting, Other]
+  ask_min_unnamed_share: 0.01      # Import data asks for real names only when unnamed masked apps hold >= 1% of events
   unnamed_label: "Unnamed app"     # masked apps without a real name: "Unnamed app 1", "Unnamed app 2"...
+  # Masked applications get the name their own window titles show (the same last part of many titles, or one
+  # dominant title); else "Unnamed app N (its main screens)". A name saved in the app map always wins.
+  title_names:
+    enabled: true
+    min_share: 0.3              # the last title part covers at least this share of the app's events...
+    min_distinct_titles: 3      # ...and ends at least this many different titles
+    dominant_share: 0.6         # or one (non-generic) title holds this share of the app's events
+    max_length: 40
+    titles_per_app: 400         # most frequent titles read per application
+    hint_min_share: 0.05        # a screen shown next to "Unnamed app N" covers at least this share
+    hint_screens: 2
+    min_people: 3               # a title or screen is used only when this many people saw it (never a person's name)
+    known_min_titles: 2         # a known name found in this many different titles names the app when nothing else does
+    # Common application names: when both the start and the end of the titles stay the same, a known name wins.
+    known_apps: [workday, servicenow, sap, sap logon, outlook, excel, word, powerpoint, teams, microsoft teams,
+                 sharepoint, onedrive, power apps, power bi, salesforce, coupa, oracle, dynamics, jira, confluence,
+                 zendesk, slack, chrome, edge, firefox, adobe acrobat, acrobat, notepad, file explorer, ariba,
+                 successfactors, taleo, icims, greenhouse, docusign, concur, netsuite, quickbooks, xero, tableau]
+    generic_titles: [home, dashboard, storage, inbox, search, search results, login, log in, sign in, sign out,
+                     logout, new tab, untitled, settings, summary, desktop, main, menu, start, welcome, loading,
+                     error, blank, about:blank, open, save as, print, notification, notifications]
   example_titles: 3                # window titles shown per application on the mapping screen
 
 # Simple process map (page 3, report section 4): the intended order of steps.
@@ -536,6 +576,31 @@ analysis:
 
 # No case ID mode ("clickstream mapping", app/nocase/). New keys only; the case-ID mode never reads them.
 nocase:
+  # English function words: never a name of a thing, never hidden from the AI as a rare word (a document using
+  # them would otherwise un-hide them and rebuild the work catalogue for nothing)
+  function_words: [the, a, an, and, or, of, to, in, on, at, by, for, with, from, into, onto, as, is, are, was, were,
+                   be, been, this, that, these, those, it, its, not, no, yes, if, then, than, so, but, up, out, over,
+                   under, after, before, per, via, all, any, each, our, your, their, his, her, we, you, they]
+  # Words of the business context that never un-hide a rare screen word: general English and words that describe
+  # documents or data rather than the work. Only business words of the context (recruiter, induction, invoice...)
+  # may change the patterns, so writing the same process in other words, or adding numbers, gives the same result.
+  context_ignore_words: [one, two, three, use, used, uses, using, only, also, just, what, which, who, whom, when, where,
+                         why, how, done, set, sets, keep, kept, found, find, place, day, days, week, weeks, month,
+                         months, year, years, time, times, hour, hours, minute, minutes, jan, feb, mar, apr, may, jun,
+                         jul, aug, sep, oct, nov, dec, january, february, march, april, june, july, august, september,
+                         october, november, december, monday, tuesday, wednesday, thursday, friday, saturday, sunday,
+                         active, level, levels, stage, stages, step, steps, process, processes, data, file, files,
+                         export, events, event, users, user, people, cases, case, application, applications, app, apps,
+                         system, systems, unnamed, desktop, label, labels, labelled, flag, flags, flagged, share,
+                         most, more, less, many, much, some, other, others, same, every, about, around, between,
+                         through, until, while, during, there, here, have, has, had, does, did, will, would, should,
+                         could, can, must, need, needs, make, makes, made, get, gets, got, start, starts, starting,
+                         end, ends, ending, first, last, next, new, old, own, way, part, parts, show, shows, shown,
+                         remaining, requested, often, usually, mostly, again, still, once, then, them, also, very,
+                         confirm, confirmed, expected, desired, outcome, purpose, scope, covers, cover, order, business]
+  # an event the export itself flags as non-process (the Studio's mapped process / non-process flag) is never linked
+  # to a process step, unless it carries the file's own label of an approved step
+  respect_process_flag: true
   # Business nouns that make a title segment a screen, not a person name (passed to screens.clean_screen as
   # extra_vocabulary; the case mode does not use them)
   screen_words: [incident, memo, credit, debit, payment, payments, run, invoice, invoices, case, cases, request,
@@ -546,6 +611,18 @@ nocase:
                  matching, match, policy, policies, driver, drivers, model, template, tracker, export, recon,
                  reconciliation, pack, team, ops, operations, chat, intranet, document, documents, finance,
                  portal, workspace, settings, overview, home, task, tasks, review, upload, download, cost, costs]
+  # Form-field and record words of business applications ("Net Price", "Company Code", "Save Draft"): never a
+  # name of a thing, never hidden from the AI, in any process. Extend freely.
+  field_words: [price, prices, net, gross, code, codes, type, types, draft, drafts, quantity, qty, unit, units,
+                amount, amounts, currency, value, total, totals, line, lines, header, item, position, material,
+                materials, service, services, delivery, deliveries, address, reference, ref, period, year, month,
+                due, terms, condition, conditions, discount, rate, rates, centre, center, company, plant, location,
+                department, category, group, owner, contact, phone, number, id, version, attachment, attachments,
+                purchasing, purchase, purchases, sales, procurement, receipt, receipts, entry, posting, document,
+                documents, table, grid, column, row, sheet, workbook, tab, panel, section, field, fields, folder,
+                queue, draft, temporary, standard, template, release, approved, rejected, pending, sent, received,
+                issued, created, changed, posted, saved, submitted, completed, open, closed, start, end, date,
+                dates, time, hours, days, start, finish, first, last, next, previous]
   screen:                            # app/nocase/screen_norm.py (window title -> stable screen label)
     # Trailing title segments that only name the application or browser (the mapped app is always included)
     app_suffixes: [excel, microsoft excel, word, microsoft word, powerpoint, microsoft powerpoint, outlook,
@@ -570,7 +647,7 @@ nocase:
     not_a_case_single_share: 0.8     # ... and this many or more -> not_a_case
     min_fill: 0.5                    # fewer events with a case ID than this -> weak
     # The case-link test (app/nocase/strategies/case_link.py)
-    min_coverage: 0.6                # case mode only when IDs cover this share of the events in scope ...
+    min_coverage: 0.5                # case mode only when IDs cover this share of the events in scope (the case rule, = intake.min_case_coverage) ...
     max_conflict_share: 0.05         # ... and fewer linked events than this have a rejected (colliding) ID
     max_actors: 3                    # an ID used by more people than this on one day is a collision (rejected)
     max_span_days: 120               # the median ID must not span more days than this
@@ -588,6 +665,8 @@ nocase:
   payload:
     # Capitalised words that are on the first-names list but are ordinary words in screens and clicks
     name_exceptions: [mark, rose, grace, frank, bob, amber, will, may, case, view, post]
+    # Words or phrases never sent to the AI, e.g. the client's own name (also config/mask_words.local.txt, one per line)
+    always_mask: []
   # Which strategy does each stage (app/nocase/strategies/): the first that applies (assign: all, as layers)
   strategies:
     episodes: [SourceSession, ActorAppContext, ActorGap, DayWindow]
@@ -602,6 +681,105 @@ nocase:
     # (scripts/calibrate_episodes.py, 13 Nov: pick regret 0 on icc_like_A and B); the pick itself never sees truth.
     score_weights: {single: 0.35, length: 0.05, concentration: 0.6}
     last_resort: [DayWindow]         # picked only when no other strategy applies (a day is never a better sitting)
+  # Build the process from the data: the work catalogue (app/nocase/engine/catalogue.py, app/api/catalogue_ai.py)
+  tiers:                             # app/nocase/engine/tiers.py: how much of a step's time the screen backs
+    enabled: true
+    # words of CONTAINER windows (a mailbox view, a blank workbook, a pane): a window with only these words, app
+    # names and UI words names no work. Extend freely; never process-specific
+    container_words: [inbox, sent, items, drafts, deleted, outbox, archive, junk, spam, folder, folders, favorites,
+                      untitled, message, messages, mail, mails, email, emails, replied, forwarded, reply, forward,
+                      send, address, addresses, contacts, book, sheet, workbook, explore, pane, panes, grid, cell,
+                      cells, formula, bar, ribbon, bottom, right, left, top, ok, cancel, yes, close, home, shell,
+                      header, icon, more, application, runtime, window, windows, desktop, explorer, gui, logon,
+                      saplogon, launchpad, page, tab, tabs, view, preview, reading, mode, protected, compatibility,
+                      autosaved, click, select, navigate, enter, type, typed, scroll, open, press, focus, paste,
+                      copy, cut, back, refresh, search, find, filter, sort, other, the, and, for, with, from, unnamed, app]
+    never_container: []              # words that ARE content even if listed above
+    # calendar views: never a process step unless the text also names the step (a meeting itself can be work)
+    never_step_words: [calendar, appointment]
+    # never evidence on their own: everyday verbs and nouns that fit almost any step
+    stop_words: [and, the, for, with, from, into, onto, step, steps, process, work, via, per, all, any, new, display,
+                 review, reviews, open, view, check, update, enter, create, record, records, details, detail, data,
+                 edit, change, read, write, add, use, confirm, save, info, information, document, documents, line,
+                 item, items, entry, entries, list, overview, status, system, field, fields, form, set, get, run,
+                 report, task, tasks]
+
+  catalogue:
+    labels_per_pattern: 2            # the file's own labels shown per pattern (largest shares)
+    used_with: 3                     # patterns used right before / after it, shown per pattern
+    design_tokens: 5500              # AI request 1 (design): filled with patterns up to about this many tokens ...
+    min_request_tokens: 2500         # ... never cut below this by a small provider (then that provider is skipped)
+    design_max_patterns: 80          # ... and at most this many patterns
+    design_hours_share: 0.5          # ... half of them the most used, the rest chosen for the new screen / action words they show
+    design_pool: 3000                # ... from this many most used patterns
+    design_vocabulary_tokens: 1200   # ... plus the work vocabulary (more actions per application, with events) in about this many
+    vocabulary_per_app: 40           # ... at most this many actions per application
+    vocabulary_min_events: 3         # ... each used at least this many times
+    generic_action_words: [click, select, navigate, type, typed, text, paste, copy, cut, back, open, close, ok, cancel,
+                           scroll, enter, tab, button, menu, home, refresh, view, explore, pane, grid, cell, row, table,
+                           window, page, the, and, for, with, from, outlook, excel, word, email, address, other,
+                           untitled, message, item, items, inbox, focus, press, key, keyboard, mouse, save, send,
+                           reply, replied, forward, forwarded, delete, print, download, search, filter, sort, find,
+                           calculate, export, import, new, edit, update, add, remove, next, previous, continue,
+                           display, execute, simulate, refresh, review, attachment, attach, file, files, link, chat,
+                           meeting, calendar, event, double, right, left, drag, drop, zoom, minimize, maximize, restore,
+                           undo, redo, yes, done, apply, clear, check, sheet, workbook, document, cells, sum, all]
+    design_doc_chars: 6000           # ... with the masked process documents cut to this length
+    classify_tokens: 5000            # AI requests 2..n: each batch filled up to about this many tokens ...
+    classify_batch: 70               # ... and at most this many patterns per batch
+    classify_coverage: 0.8           # ... sent until this share of the pattern hours is covered ...
+    classify_max_patterns: 420       # ... and at most this many patterns in all
+    max_activities: 8                # Level 4 activities per step (checked in the AI's answer)
+    max_steps: 40                    # Level 3 steps in all (checked)
+    aim: "a readable process: usually 5 to 20 steps (Level 3) in 2 to 7 stages (Level 2), 2 to 6 activities (Level 4) per step; split a step only when the patterns show different work"
+    rounds: 3                        # local placement: passes, so evidence spreads through the "used with" links
+    w_clue: 0.6                      # weight of clue words (rarer words count more)
+    w_app: 0.15                      # weight of the step's applications
+    w_neighbour: 0.8                 # weight of the patterns used right before / after (already placed)
+    w_label: 0.4                     # weight of the file's own labels, as the AI mapped them
+    min_score: 0.1                   # a pattern below this evidence stays not linked
+    ai_confidence: {high: 0.9, medium: 0.6, low: 0.3}   # the AI's word as a number (a reviewer's choice counts 1)
+    review_confidence: 0.6           # patterns placed locally below this confidence are listed for review ...
+    review_rows: 40                  # ... the largest this many
+    stop_words: [the, and, for, with, from, message, html, excel, outlook, microsoft, click, select, view, enter, type,
+                 text, grid, record, new, copy, via, explore, pane, untitled, name, org, number, email, domain]
+  discover:                          # steps found in the data itself (engine/discover.py); measured on 5 truth sets
+    resolution: 2.0                  # Louvain resolution: higher = finer groups (merging later beats splitting)
+    stage_resolution: 1.0            # local stage hint: groups worked on in the same days
+    seed: 7                          # the same data always gives the same groups
+    session_gap_minutes: 30          # one person, no gap longer than this
+    max_gap_seconds: 600             # time of an event without active time / end: gap to the next, at most this
+    transition_weight: 1.0           # weight of "used right after each other" ...
+    name_weight: 1.0                 # ... and of "same screen template in the same application"
+    entity_min_apps: 2               # a word is a name of a thing when it appears in screens of this many apps ...
+    entity_min_screens: 2            # ... and in at least this many different screens
+    entity_struct_share: 0.1         # slot rule: words in at least this share of an app's screens form the skeleton ...
+    entity_struct_screens: 20        # ... (or in this many screens, for an application with many screens)
+    entity_slot_anchor_words: 2      # ... and has at least this many fixed words around the slot
+    entity_slot_fillers: 5           # ... and a skeleton filled by at least this many different word runs is a slot for names
+    entity_ratio: 2.0                # ... and its neighbouring words appear in this many times more screens
+    min_fit: 0.05                    # local suggestion: a group needs at least this word fit to get a step
+    join_share: 0.8                  # a second group joins a step when its fit is this share of the step's best
+    name_boost: 6                    # a word of the step's name counts as this many mentions in its description
+    min_group_share: 0.001           # a group under this share of hours joins its most-used neighbour group
+    card_coverage: 0.97              # AI cards for the largest groups until this share of hours ...
+    card_min_word_screens: 3         # a word seen in fewer screens than this is masked on the cards (names, subjects)
+    card_word_actor_share: 0.3       # ... or used by fewer than this share of the people of its application(s)
+    card_word_min_app_actors: 4      # (that second test only for applications used by at least this many people)
+    action_word_people_share: 0.3    # a word in the actions (control labels) of this share of an application's people ...
+    action_word_forms: 5             # ... in this many different actions is the application's own vocabulary: not hidden
+    cards_per_request: 120           # AI task nc_discover_steps: groups per request (one request keeps names consistent) ...
+    max_cards: 200                   # ... and at most this many groups in all (largest first)
+    doc_chars: 20000                 # ... the process documents' masked text sent with them, cut to this length
+    overview_top: 8                  # ... applications / labels listed in the data overview
+    aim: "a readable process: usually 5 to 20 steps (Level 3) in 2 to 7 stages (Level 2); split a step only when the screens show different work"
+    shell_words: [window, logon, launcher, runtime, gui, application, desktop, client, web, online]   # + the app's own name = a shell title
+    card_apps: 3                     # what one AI card shows: top applications, screens and clicks
+    card_screens: 6
+    card_clicks: 3
+    stop_words: [the, and, for, with, from, page, window, screen, home, new, view, list, file, tab, microsoft,
+                 google, chrome, edge, app, application, this, that, are, per, one, all, any, into, when, only,
+                 has, have, been, their, then, than, not, use, used, using]
   assign:
     inferred_min_share: 0.9          # SourceLabel: a unit takes its labelled events' majority step at this share
     rule_statuses: [sme_confirmed, rule]   # library rules with these statuses are applied
@@ -673,14 +851,25 @@ nocase:
     switch_gap_seconds: 1800         # an app switch: consecutive events of one actor within this
     month_end_days: 3                # the last N days of the month count as month end
     cycle_percentile: 90             # case / partial mode: the cycle-time percentile shown
+    observed_sources: [source_label, rule]   # step links counted as observed hours (the rest is inferred)
   flow:                              # app/nocase/engine/flow.py
-    min_episodes: 20                 # an inferred edge must be seen in this many episodes ...
-    min_actors: 2                    # ... by this many people
+    min_episodes: 20                 # an inferred edge must be seen in at most this many work sessions ...
+    min_episodes_floor: 2            # ... and at least this many ...
+    min_episodes_share: 0.02         # ... in between: this share of the sessions that hold two different steps
+    min_actors: 2                    # ... by this many people (fewer when the data has fewer people)
+    session_gap_minutes: 30          # a session (for the order between steps): one person, no gap over this
+    case_min_cases: 10               # transitions from case IDs (also a partial case column) need at least this many cases ...
+    case_edge_share: 0.05            # ... and an arrow drawn from them at least this share of those cases
+    max_back_steps: 2                # an arrow going back more steps than this in the business order is listed, not drawn (next case)
+    max_ahead_steps: 3               # ... or going ahead more steps than this
+    start_end_coverage: 0.8          # Start / End arrows: the most common first / last steps until this share of sessions
+    start_end_max: 4                 # ... at most this many arrows on each side
     max_edges: 12                    # edges drawn besides the business-order spine
     top_down_after_steps: 6          # a map with more steps runs top to bottom (labels stay readable)
   confidence:                        # app/nocase/engine/confidence.py
     default_weight: 1.0              # weight of a signal without a calibrated weight
     bands: {high: 0.8, medium: 0.6, low: 0.4}
+    evidence_weight: 0.5             # confidence x (1 - w + w x share of the step's hours the screen backs)
     max_questions: 50                # SME questions kept (conflicting units first)
   checks:                            # app/nocase/report/checks.py
     hours_tolerance: 0.05
@@ -712,8 +901,15 @@ nocase:
 # pre-fills page 1; false = page 1 exactly as before. Borderline evidence -> "confirm" (no-case, with a question).
 intake:
   auto_detect: true
-  min_case_coverage: 0.6             # a case column must be filled in this share of the scope rows ...
-  case_coverage_with_margin: 0.7     # ... and in this share (and no test near its limit) for a direct "case"
+  # THE case rule: case IDs filled in at least this share of the scope rows -> case ID mode; below it -> no-case
+  # ID mode (detection, a text ID found in titles, and a case mapping chosen by hand all follow it). In case mode
+  # the rows without a case ID are left out of the case analysis and counted, never a reason to block it.
+  min_case_coverage: 0.5
+  # The rows the case rule counts: process_rows = the rows the file's process / non-process flag marks as process
+  # work (work outside the process - e-mail, chat, file handling - has no case); all_rows = every row. Without a
+  # mapped flag every row counts. In case mode the rows outside the process keep their time but carry no case.
+  case_coverage_basis: process_rows
+  case_coverage_with_margin: 0.5     # a direct "case" needs this share (and no other test near its limit)
   margin: 0.1                        # a test within 10% of its limit -> "confirm"
   min_median_events: 2               # repeats: median events per value ...
   max_single_share: 0.5              # ... and at most this share of single-event values
@@ -725,6 +921,9 @@ intake:
   max_shared_value_days: 0.2         # ... and at most this share of value-days used by more people than nocase.case_link.max_actors
   max_value_day_share: 0.5           # without a user column: a typical value may occur on at most this share of days ...
   category_min_days: 7               # ... checked only when the file spans at least this many days
+  category_max_digit_share: 0.5      # with a user column: only for word-like values (at most this share hold a digit)
+  id_name_endings: ["id", "key", "no", "nr", "num", "number", "ref", "code"]   # a column named like this is an ID, never a step name
+  step_run_names: [abstractioninstance, stepinstance, taskinstance, activityinstance]   # one run of one step, not a case
   person_ratio: [0.8, 1.25]          # distinct values / distinct users in this range ...
   person_pairs_ratio: 1.1            # ... and (value, user) pairs barely more than either -> it is the user column
   time_parse_rate: 0.9               # a column that reads as dates in this share is a time, not a case
@@ -744,3 +943,8 @@ intake:
   derive_pattern_match: 0.95         # a "Derive it" pattern must match this share of them
   whole_value_share: 0.9             # an "ID" that is the whole cell this often is a column of IDs, not IDs in text
   reasons_shown: 5                   # column reasons in the banner (all of them are in "Why?")
+
+# ---------------------------------------------------------------- Studio screens (/studio, app/api/studio.py)
+studio:
+  dataset_class: public           # the Studio start screen has no data-class choice: uploads use this class
+  main_page: true                  # the Studio is the app's main page (/); the earlier multi-page UI stays at /classic

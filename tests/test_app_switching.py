@@ -139,14 +139,14 @@ def test_ping_pong(tmp_path):
 
 def test_no_raw_hashes_anywhere(tmp_path):
     from app.core.report import generate_report
-    job = make_job(tmp_path)           # no app map: masked apps become "Unnamed app N"
+    job = make_job(tmp_path)           # no app map: masked apps are named from their window titles
     folder = jobs.job_folder(job["job_id"])
     paths = generate_report(job["job_id"])
     outputs = {SWITCHES_FILE: text_values(folder / SWITCHES_FILE),
                "mining.json": (folder / "mining.json").read_text(encoding="utf-8"),
                "facts.json": (folder / "facts.json").read_text(encoding="utf-8"),
                "report.html": paths["html"].read_text(encoding="utf-8")}
-    assert "Unnamed app" in outputs[SWITCHES_FILE]
+    assert "Workday" in outputs[SWITCHES_FILE] and "Unnamed app" not in outputs[SWITCHES_FILE]
     for name, text in outputs.items():
         assert not HEX32.search(text), name
     facts = json.loads(outputs["facts.json"])

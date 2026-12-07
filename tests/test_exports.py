@@ -122,9 +122,9 @@ def test_nocase_maps_readouts_and_pages_export(tmp_path, monkeypatch):
     ro.save(folder, report, type("A", (), {"provider": "fake", "model": "fake-1"})(), "f" * 64)
     html = c.get(f"/api/jobs/{jid}/readout.html").text
     pdf = _pdf_text(c.get(f"/api/jobs/{jid}/readout.pdf").content)
-    for part in ("Most effort sits in offers", "01 · Objective and scope", "05 · Interventions", "Agree the pilot"):
+    for part in ("Most effort sits in offers", "Business transformation", "Targeted interventions",
+                 "Where work is concentrated", "The As-Is process", "Agree the pilot"):
         assert part in html and part in pdf, part
-    assert pdf_mod.readout_html  # the same element list renders both
     # the analysis and insights pages
     a = c.get(f"/api/jobs/{jid}/analysis.html")
     assert a.status_code == 200 and "Steps" in a.text and "Offer Processing" in a.text and "<table>" in a.text

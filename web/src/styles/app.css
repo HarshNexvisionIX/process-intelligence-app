@@ -275,3 +275,37 @@ code.module{font-size:11px;color:#334560;word-break:break-word}
 .flow-table td:first-child,.flow-table th:first-child{white-space:nowrap;width:36px}
 .flow-table .move-cell .icon-button{display:inline-flex;vertical-align:middle;width:30px;height:30px}
 .flow-table td{padding-top:8px;padding-bottom:8px}
+
+/* Row filter on Import data */
+.row-filter{margin:16px 0;border:1px solid var(--pl-border,#e2e8f0);border-radius:12px;padding:12px 14px;background:var(--pl-surface,#fff)}
+.row-filter-head{display:flex;gap:10px;align-items:flex-start;margin-bottom:8px}
+.row-filter-head>svg{color:var(--pl-accent,#2563eb);flex-shrink:0;margin-top:2px}
+.row-filter-head>div{flex:1;min-width:0}.row-filter-head b{display:block}.row-filter-head span{font-size:13px;color:var(--pl-muted)}
+.row-filter-rule{border-top:1px dashed var(--pl-border,#e2e8f0);padding:10px 0}
+.row-filter-tools{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:6px 0}
+.row-filter-tools input{max-width:240px}
+.row-filter-values{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:2px 14px;max-height:240px;overflow:auto;padding:4px 0}
+.row-filter-values .checkbox-row span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.row-filter-values small{color:var(--pl-muted);margin-left:4px}
+/* Business context: the export's own process levels */
+.data-levels{display:flex;flex-direction:column;gap:6px;align-items:flex-start;margin:0 0 14px;padding:12px 14px;border:1px solid #b7d3f7;background:#f3f8ff;border-radius:12px}
+.data-levels>span{font-size:13px;color:var(--pl-muted)}
+.data-levels.warn{border-color:#f5c26b;background:#fffaf0}
+.data-levels-warn{color:#b45309 !important;font-weight:600}
+/* Start / End boxes on the process maps */
+.flow-boundary{width:150px;height:46px;border-radius:23px;border:1.5px solid #64748b;background:#f1f5f9;display:flex;align-items:center;justify-content:center;gap:8px;font-size:13px;color:#1e293b}
+.flow-boundary span{font-size:11px;color:#64748b}
+.business-stage-split{font-size:11px;color:#b45309;margin-top:2px}
+.row-actions{white-space:nowrap}
+/* steps found in the data (no case ID) */
+.discover-box{display:flex;flex-direction:column;gap:10px;margin-top:10px}
+.discover-head{display:flex;flex-direction:column;gap:4px;padding:12px 14px;border:1px solid #b7d3f7;background:#f3f8ff;border-radius:12px}
+.discover-head>span{font-size:13px;color:var(--pl-muted)}
+.discover-table{max-height:560px;overflow:auto}
+.discover-table input[type=text],.discover-table input:not([type]){min-width:160px}
+.discover-screens ul{margin:4px 0 0;padding-left:16px;font-size:12px;color:var(--pl-muted)}
+.muted-row td{opacity:.55}
+.step-title{margin:14px 0 4px;font-size:14px;color:var(--pl-ink,#182f50)}
+.scope-filter{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:0 0 14px;padding:10px 14px;background:#f5f8fd;border:1px solid #e1e9f5;border-radius:10px;font-size:13px;color:#344054}
+.scope-filter .pill-tabs button.active{background:#fff;color:#155eef;box-shadow:0 1px 2px rgba(16,24,40,.08)}
+.scope-filter .input-help{margin:0}

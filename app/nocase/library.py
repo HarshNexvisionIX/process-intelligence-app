@@ -132,6 +132,39 @@ def load_rules(process: str | None) -> list[dict]:
     return list(data.get("rules", []) if isinstance(data, dict) else data)
 
 
+SCREEN_MAP = "screen_map.json"
+
+
+def screen_key(app, screen, action) -> str:
+    """The exact identity of a screen unit: application + cleaned screen + click (case and spacing ignored)."""
+    norm = lambda v: "" if v is None or (isinstance(v, float) and v != v) else " ".join(str(v).lower().split())  # noqa: E731
+    return "\x1f".join((norm(app), norm(screen), norm(action)))
+
+
+def load_screen_map(process: str | None) -> dict[str, dict]:
+    """Confirmed links screen unit -> step (or other work), written when a reviewer applies discovered steps:
+    {key: {"step": ..., "stage": ..., "by": ..., "group": ...}}; step None = other work."""
+    if not process:
+        return {}
+    p = pack_dir(process) / SCREEN_MAP
+    if not p.exists():
+        return {}
+    import json
+    return dict(json.loads(p.read_text(encoding="utf-8")).get("links") or {})
+
+
+def save_screen_map(process: str, links: dict[str, dict], by: str, replace: bool = True) -> int:
+    import json
+    from datetime import datetime, timezone
+    p = pack_dir(process) / SCREEN_MAP
+    p.parent.mkdir(parents=True, exist_ok=True)
+    cur = {} if replace else load_screen_map(process)
+    cur.update(links)
+    p.write_text(json.dumps({"by": by, "at": datetime.now(timezone.utc).isoformat(), "links": cur},
+                            ensure_ascii=False, indent=1), encoding="utf-8")
+    return len(cur)
+
+
 def rule_problems(rules: list[dict], texts: list[str]) -> dict[str, str]:
     """{rule id: problem}: unknown status, a regex that does not compile, has a nested quantifier, is too long,
     or is too slow on these texts (level4's guard: a separate process with a time limit)."""

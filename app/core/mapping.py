@@ -165,8 +165,10 @@ def detect_timestamp_format(con: duckdb.DuckDBPyConnection, table: str, column: 
     non_null = con.execute(f"SELECT COUNT({q}) FROM {table}").fetchone()[0]
     if non_null == 0:
         return None, 0.0
-    if "WITH TIME ZONE" in dtype:
-        return "native_tz", 1.0  # the column type itself carries the offset
+    if "WITH TIME ZONE" in dtype or dtype.upper().startswith("TIMESTAMPTZ"):
+        # the column type itself carries the offset (DuckDB 2 names nanosecond ones TIMESTAMPTZ_NS, and a
+        # TIMESTAMPTZ_NS does not cast to TIMESTAMP: read as "native" every value would become NULL)
+        return "native_tz", 1.0
     if dtype.startswith(("TIMESTAMP", "DATE")):
         return "native", 1.0
 
@@ -271,6 +273,15 @@ def _data_score(col, role: str, min_ts_rate: float) -> tuple[float, str]:
             return (0.8 if text_like else 0.5), f"{_distinct(col)} distinct values"
         return 0.1, f"{_distinct(col)} distinct values"
     if role == "application":
+        # A hashed application ID is unreadable: the readable name column next to it must win.
+        if col.code_like >= settings()["mapping"]["code_like_share"]:
+            # graded, so a column whose most common values are names (only its long tail hashed) still beats the
+            # fully hashed ID column beside it
+            return 0.1 + 0.2 * (1 - col.code_like), "values look like codes (a readable name column is better)"
+        # IDs such as APP009 are not hashes but still not names: a column of real words wins over them
+        words = [v for v in col.samples if re.search(r"[a-z]{3}", str(v))]
+        if col.samples and len(words) / len(col.samples) < 0.3:
+            return 0.3, "values look like IDs (a readable name column is better)"
         if 1 <= col.distinct <= 5000 and r < 0.5:
             return (0.8 if text_like else 0.4), f"{_distinct(col)} distinct values"
         return 0.1, f"{_distinct(col)} distinct values"
@@ -406,6 +417,19 @@ class Check:
     message: str
 
 
+def case_rows_sql(mapping: dict, column: str | None = None) -> str:
+    """SQL: the rows that should carry a case ID (mapping["case_rows"] = {"column", "values"}): the rows the file
+    marks as process work. Activity outside the process (e-mail, chat, file handling) has no case, so the case rule
+    (intake.min_case_coverage) is measured on these rows only. "TRUE" when the mapping sets none. `column` names the
+    column to test instead (the attr_* copy in events.parquet)."""
+    cr = mapping.get("case_rows") or {}
+    col = column or cr.get("column")
+    vals = [str(v).strip().lower() for v in cr.get("values") or []]
+    if not col or not vals:
+        return "TRUE"
+    return (f"lower(trim(CAST({quote_ident(col)} AS VARCHAR))) IN ({', '.join(sql_literal(v) for v in vals)})")
+
+
 def scope_where(mapping: dict) -> str:
     """SQL condition that keeps only the rows the user chose to keep.
 
@@ -423,6 +447,15 @@ def scope_where(mapping: dict) -> str:
     if scope.get("filter_column") and scope.get("filter_values"):
         values = ", ".join(sql_literal(str(v)) for v in scope["filter_values"])
         parts.append(f"CAST({quote_ident(scope['filter_column'])} AS VARCHAR) IN ({values})")
+    # Row filters chosen on Import data: keep rows whose value is one of the ticked values (every column must
+    # match), and leave out rows whose value is one of the others (any column). Same matching as the no-case mode.
+    if scope.get("keep_rows_where") or scope.get("drop_rows_where"):
+        from app.nocase.ingest import _match
+        for col, vals in (scope.get("keep_rows_where") or {}).items():
+            parts.append(_match(col, list(vals)))
+        drops = [_match(col, list(vals)) for col, vals in (scope.get("drop_rows_where") or {}).items()]
+        if drops:
+            parts.append("NOT (" + " OR ".join(drops) + ")")
     return " AND ".join(parts) if parts else "TRUE"
 
 
@@ -469,6 +502,20 @@ def validate_mapping(con: duckdb.DuckDBPyConnection, mapping: dict, rows: int,
     if kept == 0:
         return [Check("Rows in scope", False, "error", "No rows are left after your filters.")]
 
+    # 4b. Blocker: the case rule (intake.min_case_coverage). Case IDs filled in under this share of the rows in
+    #     scope (counted before "Leave out rows without a case ID", which would hide them) -> no-case ID mode.
+    rule = float(settings()["intake"]["min_case_coverage"])
+    base = {**mapping, "scope": {**(mapping.get("scope") or {}), "drop_missing_case": False}}
+    basis = case_rows_sql(mapping)            # the process rows when the file marks them (case_rows)
+    all_n, all_case = con.execute(f"SELECT COUNT(*), COUNT({case_q}) FROM src WHERE {scope_where(base)} "
+                                  f"AND {basis}").fetchone()
+    cover = all_case / all_n if all_n else 0.0
+    if cover < rule:
+        return [Check("Case ID coverage", False, "error",
+                      f"Case IDs are filled in only {cover:.1%} of the "
+                      f"{'process ' if basis != 'TRUE' else ''}rows in scope (under {rule:.0%}): this file "
+                      "is analysed without case IDs. Choose 'No case ID' on Import data.")]
+
     # 5. Plain fact: how many rows the filters keep and leave out.
     left_out = max(rows - kept, 0)
     checks = [Check("Rows in scope", True, "info",
@@ -502,7 +549,9 @@ def validate_mapping(con: duckdb.DuckDBPyConnection, mapping: dict, rows: int,
         message = f"{miss:.1%} of the rows kept have no {label.lower()}."
         if not ok:
             message += (f" If these rows are unrelated activity, tick '{tick}'. "
-                        "Otherwise the quality check will count them as missing data.")
+                        + ("Otherwise they are left out of the case analysis and counted in the quality check."
+                           if label == "Case ID" else
+                           "Otherwise the quality check will count them as missing data."))
         checks.append(Check(f"{label} completeness", ok, "warning", message))
 
     # 8. About one event per case usually means an event ID was chosen as the case ID.

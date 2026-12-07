@@ -11,6 +11,7 @@ invents cases (worse than missing one), so borderline evidence gives "confirm" (
                  no-case mode (coverage, collisions, span); "Derive it" is pre-filled only when one of its
                  ID patterns expresses the shape, else case_ready
     5 decision   case (with margin) | confirm | partial | no_case
+                 the case rule: case IDs in under intake.min_case_coverage (50%) of the scope rows -> never case
 Column names and statistics only: no value is ever stored. Uses DuckDB aggregates; only the "rises with time"
 check samples (fixed seed).
 """
@@ -116,9 +117,9 @@ def test_column(con, col: str, dtype: str, r: dict, n: int, time_like: bool) -> 
                (SELECT COUNT(DISTINCT CAST(__ts AS DATE)) FROM v)
         """).fetchone()
     coverage = filled / n if n else 0.0
+    # coverage is the case rule itself (intake.min_case_coverage): a hard line, never "near its limit"
     tests = [_test("coverage", coverage >= float(c["min_case_coverage"]), round(coverage, 4),
-                   float(c["min_case_coverage"]), f"filled in {100 * coverage:.0f}% of scope rows",
-                   _near(coverage, float(c["min_case_coverage"]), True))]
+                   float(c["min_case_coverage"]), f"filled in {100 * coverage:.0f}% of scope rows")]
     # not an event counter (nearly unique per row AND rising with time across all actors; sampled, fixed seed)
     counter = False
     if distinct and filled and distinct / filled >= float(c["counter"]["min_unique_share"]):
@@ -169,7 +170,17 @@ def test_column(con, col: str, dtype: str, r: dict, n: int, time_like: bool) -> 
     # Added to the prompt's list (the safety rule): an application or click name repeats, covers every row and
     # may span little time, but it is a category - few values, each used by many people on the same day.
     # Without a user column: a value present on most days of a file spanning at least category_min_days days.
-    everyday = (shared is None and (days or 0) >= int(c["category_min_days"])
+    # With a user column the same check applies to a column without a case-like name: a click or step name such as
+    # "Click_Submit" is used on most days, a case ID only while its case is open.
+    # ... and, with a user column, for a column whose values are words rather than IDs (a click or step name such
+    # as "Click_Submit" is used on most days; a case ID carries digits and lives only while its case is open).
+    wordy = False
+    if shared is not None and not hint:
+        digits = con.execute(f"""
+            SELECT AVG(CASE WHEN regexp_matches(CAST({q} AS VARCHAR), '[0-9]') THEN 1.0 ELSE 0 END)
+            FROM (SELECT DISTINCT {q} FROM {SCOPE} WHERE {q} IS NOT NULL LIMIT {int(c['measure_sample_rows'])})""").fetchone()[0]
+        wordy = (digits or 0) <= float(c["category_max_digit_share"])
+    everyday = ((shared is None or wordy) and (days or 0) >= int(c["category_min_days"])
                 and (day_share or 0) > float(c["max_value_day_share"]))
     category = distinct < int(c["min_case_values"]) or (shared or 0) > float(c["max_shared_value_days"]) or everyday
     tests.append(_test("not_a_category", not category,
@@ -180,6 +191,26 @@ def test_column(con, col: str, dtype: str, r: dict, n: int, time_like: bool) -> 
                        if everyday else
                        f"{100 * (shared or 0):.0f}% of its values are used by more than {shared_max} people on the same day "
                        "(a category such as an application, not a case)"))
+    # A column named as a step, click, screen, application or process level (Activity, Activity Alias, Action,
+    # Window title, Process Level 3 ...) holds what was done, never which case it was done for, unless its name
+    # also says case (e.g. "Case activity ID" stays a candidate).
+    from app.core.mapping import name_score
+    # Partial names count for the step / click / screen / application roles; the level roles only by their exact
+    # names ("process_instance" merely contains "process"). A name ending like an identifier ("Transaction ID",
+    # "Activity No", "ProcessInstanceId") stays a candidate: it names an ID, not what was done.
+    norm = re.sub(r"[^a-z0-9]", "", col.lower())
+    named_as = next((role for role in ("action", "activity", "window_title", "application")
+                     if name_score(col, role) >= 0.6), None) \
+        or next((role for role in ("stage", "level1", "level3") if name_score(col, role) >= 1.0), None)
+    id_like = norm.endswith(tuple(c["id_name_endings"]))
+    step_name = named_as is not None and not hint and not id_like
+    # A step-run ID (abstraction_instance_id, task_instance_id ...) numbers one run of ONE step: it repeats over
+    # the clicks of that run, but a run is never a case. A plain "instance_id" may be a process instance: kept.
+    if not hint and any(norm.startswith(w) for w in c["step_run_names"]):
+        named_as, step_name = "step run ID", True
+    tests.append(_test("not_a_step_name", not step_name, named_as, None,
+                       f"the column name says it is a {named_as.replace('_', ' ') if named_as else ''} column "
+                       "(what was done), not a case ID"))
     tests.append(_test("sensible_span", span is None or span <= float(c["max_span_days"]),
                        None if span is None else round(float(span), 3), float(c["max_span_days"]),
                        f"one value typically spans {span or 0:.0f} days",
@@ -298,7 +329,8 @@ def detect(con, prof=None, nc_mapping=None) -> dict:
                     if any(t["test"] == "not_an_event_counter" and not t["passed"] for t in x["tests"])}
         text = text_ids(con, r, n, counters)
         cl = settings()["nocase"]["case_link"]
-        if text and text["coverage"] >= float(cl["min_coverage"]) and text["conflict_share"] < float(cl["max_conflict_share"]) \
+        if text and text["coverage"] >= float(c["min_case_coverage"]) \
+                and text["conflict_share"] < float(cl["max_conflict_share"]) \
                 and text["span_ok"]:
             margin_ok = text["coverage"] >= float(c["case_coverage_with_margin"])
             if text["derive_pattern"]:

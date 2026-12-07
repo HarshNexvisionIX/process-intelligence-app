@@ -96,6 +96,16 @@ def build(folder: Path, process: str | None = None) -> dict:
         if contra:
             reasons.append(f"{100 * contra:.1f}% of its events are in units with conflicting labels")
         conf = None if sup is None else max(0.0, sup - contra)
+        # how much of the step's time the screen itself backs (engine/tiers.py): time placed by the export's
+        # label alone or by the neighbours lowers the confidence, so a step that collects container time cannot
+        # be High just because its links were approved
+        tiers_h = s.get("hours_by_evidence") or {}
+        if conf is not None and tiers_h:
+            from app.nocase.engine.tiers import SEEN
+            seen = sum(v for k, v in tiers_h.items() if k in SEEN) / (sum(tiers_h.values()) or 1.0)
+            wt = float(_cfg().get("evidence_weight", 0.5))
+            conf = conf * (1 - wt + wt * seen)
+            reasons.append(f"{100 * seen:.0f}% of its hours are backed by what the screen shows")
         steps[s["step"]] = {"confidence": None if conf is None else round(conf, 4), "band": band(conf),
                             "support": None if sup is None else round(sup, 4), "contradiction": round(contra, 4),
                             "reasons": reasons[:3] or ["no evidence scores for its sources"]}

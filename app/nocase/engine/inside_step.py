@@ -23,6 +23,7 @@ import json
 import re
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 from app.core.config import settings
@@ -82,7 +83,14 @@ def step_detail(step: str, ev: pd.DataFrame, runs: pd.DataFrame, step_hours: flo
                 "message": f"not enough runs to describe how this step is done ({n_runs} run(s), at least "
                            f"{c['min_runs']} needed)"}
     d = d.assign(activity=d["activity"].fillna(OTHER))
-    seqs = d.groupby("run_no")["activity"].agg(lambda s: tuple(_merge(list(s))))
+    # the runs as slices of one array pass (d is sorted by run; a group per run took minutes on a large file)
+    dd = d[d["run_no"].notna()]
+    run_arr, act_arr = dd["run_no"].to_numpy(), dd["activity"].to_numpy(dtype=object)
+    ts_ns = dd["ts"].to_numpy(dtype="datetime64[ns]").astype("int64")
+    cut = np.flatnonzero(run_arr[1:] != run_arr[:-1]) + 1
+    bounds = list(zip(np.r_[0, cut], np.r_[cut, len(run_arr)])) if len(run_arr) else []
+    seqs = pd.Series([tuple(_merge(list(act_arr[i:j]))) for i, j in bounds],
+                     index=pd.Index([run_arr[i] for i, _ in bounds], name="run_no"), dtype=object).sort_index()
     keys = seqs.map(lambda s: compact(s, int(c.get("pattern_max_items", 5))))
     actor_of = r["actor_mask"]
     pat = pd.DataFrame({"pattern": keys, "actor": actor_of.reindex(seqs.index)})
@@ -127,13 +135,14 @@ def step_detail(step: str, ev: pd.DataFrame, runs: pd.DataFrame, step_hours: flo
     # at least rework_gap_minutes; a return within the gap is back-and-forth (normal switching), counted apart
     gap = float(c["rework_gap_minutes"]) * 60
     rework_runs = back_runs = back_switches = 0
-    for _, g in d.groupby("run_no"):
-        last: dict[str, pd.Timestamp] = {}
+    gap_ns = gap * 1e9
+    for i, j in bounds:
+        last: dict[str, int] = {}
         prev = None
         hit = back = False
-        for a, t in zip(g["activity"], g["ts"]):
+        for a, t in zip(act_arr[i:j], ts_ns[i:j]):
             if a != prev and a in last:
-                if (t - last[a]).total_seconds() >= gap:
+                if (t - last[a]) >= gap_ns:
                     hit = True
                 else:
                     back = True

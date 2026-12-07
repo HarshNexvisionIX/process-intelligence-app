@@ -71,7 +71,7 @@
     "number": 3,
     "passed": true,
     "recomputed": 140.98,
-    "report": 140.98000000000002
+    "report": 140.98
    },
    {
     "check": "Hours: sum over applications = total",
@@ -119,21 +119,45 @@
     "number": 3,
     "passed": true,
     "recomputed": [
+     "Coupa",
      "Excel",
+     "Outlook",
      "SAP Logon",
      "ServiceNow",
-     "Unnamed app 1",
-     "Unnamed app 2",
-     "Unnamed app 3"
+     "Workday"
     ],
     "report": [
+     "Coupa",
      "Excel",
+     "Outlook",
      "SAP Logon",
      "ServiceNow",
-     "Unnamed app 1",
-     "Unnamed app 2",
-     "Unnamed app 3"
+     "Workday"
     ]
+   },
+   {
+    "check": "Coupa: active hours (input rows)",
+    "kind": "hours",
+    "number": 3,
+    "passed": true,
+    "recomputed": 13.78111111111111,
+    "report": 13.78111111111111
+   },
+   {
+    "check": "Coupa: events (input rows)",
+    "kind": "count",
+    "number": 3,
+    "passed": true,
+    "recomputed": 1555,
+    "report": 1555
+   },
+   {
+    "check": "Coupa: cases (input rows)",
+    "kind": "count",
+    "number": 3,
+    "passed": true,
+    "recomputed": 354,
+    "report": 354
    },
    {
     "check": "Excel: active hours (input rows)",
@@ -158,6 +182,30 @@
     "passed": true,
     "recomputed": 374,
     "report": 374
+   },
+   {
+    "check": "Outlook: active hours (input rows)",
+    "kind": "hours",
+    "number": 3,
+    "passed": true,
+    "recomputed": 13.2975,
+    "report": 13.2975
+   },
+   {
+    "check": "Outlook: events (input rows)",
+    "kind": "count",
+    "number": 3,
+    "passed": true,
+    "recomputed": 1499,
+    "report": 1499
+   },
+   {
+    "check": "Outlook: cases (input rows)",
+    "kind": "count",
+    "number": 3,
+    "passed": true,
+    "recomputed": 354,
+    "report": 354
    },
    {
     "check": "SAP Logon: active hours (input rows)",
@@ -208,7 +256,7 @@
     "report": 400
    },
    {
-    "check": "Unnamed app 1: active hours (input rows)",
+    "check": "Workday: active hours (input rows)",
     "kind": "hours",
     "number": 3,
     "passed": true,
@@ -216,7 +264,7 @@
     "report": 32.26138888888889
    },
    {
-    "check": "Unnamed app 1: events (input rows)",
+    "check": "Workday: events (input rows)",
     "kind": "count",
     "number": 3,
     "passed": true,
@@ -224,60 +272,12 @@
     "report": 3600
    },
    {
-    "check": "Unnamed app 1: cases (input rows)",
+    "check": "Workday: cases (input rows)",
     "kind": "count",
     "number": 3,
     "passed": true,
     "recomputed": 400,
     "report": 400
-   },
-   {
-    "check": "Unnamed app 2: active hours (input rows)",
-    "kind": "hours",
-    "number": 3,
-    "passed": true,
-    "recomputed": 13.78111111111111,
-    "report": 13.78111111111111
-   },
-   {
-    "check": "Unnamed app 2: events (input rows)",
-    "kind": "count",
-    "number": 3,
-    "passed": true,
-    "recomputed": 1555,
-    "report": 1555
-   },
-   {
-    "check": "Unnamed app 2: cases (input rows)",
-    "kind": "count",
-    "number": 3,
-    "passed": true,
-    "recomputed": 354,
-    "report": 354
-   },
-   {
-    "check": "Unnamed app 3: active hours (input rows)",
-    "kind": "hours",
-    "number": 3,
-    "passed": true,
-    "recomputed": 13.2975,
-    "report": 13.2975
-   },
-   {
-    "check": "Unnamed app 3: events (input rows)",
-    "kind": "count",
-    "number": 3,
-    "passed": true,
-    "recomputed": 1499,
-    "report": 1499
-   },
-   {
-    "check": "Unnamed app 3: cases (input rows)",
-    "kind": "count",
-    "number": 3,
-    "passed": true,
-    "recomputed": 354,
-    "report": 354
    },
    {
     "check": "Participants in the input rows = in the report",
@@ -3566,7 +3566,7 @@
     "kind": "hours",
     "number": 7,
     "passed": true,
-    "recomputed": 68930.00277777779,
+    "recomputed": 68930.00277777777,
     "report": 68930.00277777779
    },
    {
@@ -3582,7 +3582,7 @@
     "kind": "hours",
     "number": 7,
     "passed": true,
-    "recomputed": 38265.81249999999,
+    "recomputed": 38265.8125,
     "report": 38265.812500000015
    },
    {
@@ -3598,7 +3598,7 @@
     "kind": "hours",
     "number": 7,
     "passed": true,
-    "recomputed": 26350.46416666666,
+    "recomputed": 26350.464166666665,
     "report": 26350.46416666666
    },
    {
@@ -3614,7 +3614,7 @@
     "kind": "hours",
     "number": 7,
     "passed": true,
-    "recomputed": 15106.62888888889,
+    "recomputed": 15106.628888888888,
     "report": 15106.628888888892
    },
    {
@@ -3630,7 +3630,7 @@
     "kind": "hours",
     "number": 7,
     "passed": true,
-    "recomputed": 14766.948888888885,
+    "recomputed": 14766.948888888888,
     "report": 14766.948888888885
    },
    {
@@ -3646,7 +3646,7 @@
     "kind": "hours",
     "number": 7,
     "passed": true,
-    "recomputed": 9359.008055555554,
+    "recomputed": 9359.008055555556,
     "report": 9359.008055555556
    },
    {
@@ -3662,7 +3662,7 @@
     "kind": "hours",
     "number": 7,
     "passed": true,
-    "recomputed": 8723.921111111094,
+    "recomputed": 8723.92111111111,
     "report": 8723.921111111116
    },
    {
@@ -3694,7 +3694,7 @@
     "kind": "hours",
     "number": 7,
     "passed": true,
-    "recomputed": 5103.100277777777,
+    "recomputed": 5103.100277777778,
     "report": 5103.100277777778
    },
    {
@@ -3776,25 +3776,25 @@
     "passed": true,
     "recomputed": [
      [
-      "Unnamed app 1",
+      "Workday",
       "Excel",
       1382
      ],
      [
       "Excel",
-      "Unnamed app 1",
+      "Workday",
       1379
      ]
     ],
     "report": [
      [
-      "Unnamed app 1",
+      "Workday",
       "Excel",
       1382
      ],
      [
       "Excel",
-      "Unnamed app 1",
+      "Workday",
       1379
      ]
     ]
@@ -4747,9 +4747,9 @@
    "ci_high": null,
    "ci_low": null,
    "id": "F049",
-   "label": "Switch from Unnamed app 1 to Excel",
+   "label": "Switch from Workday to Excel",
    "meta": {
-    "from": "Unnamed app 1",
+    "from": "Workday",
     "rank": 1,
     "to": "Excel"
    },
@@ -4767,11 +4767,11 @@
    "ci_high": null,
    "ci_low": null,
    "id": "F050",
-   "label": "Switch from Excel to Unnamed app 1",
+   "label": "Switch from Excel to Workday",
    "meta": {
     "from": "Excel",
     "rank": 2,
-    "to": "Unnamed app 1"
+    "to": "Workday"
    },
    "section": "resources",
    "source": "in 374 cases; median gap 0 s",
@@ -5584,9 +5584,9 @@
    "ci_high": null,
    "ci_low": null,
    "id": "F091",
-   "label": "Active hours in Unnamed app 1",
+   "label": "Active hours in Workday",
    "meta": {
-    "application": "Unnamed app 1",
+    "application": "Workday",
     "rank": 2
    },
    "section": "hours",
@@ -5603,9 +5603,9 @@
    "ci_high": null,
    "ci_low": null,
    "id": "F092",
-   "label": "Unnamed app 1: share of active hours",
+   "label": "Workday: share of active hours",
    "meta": {
-    "application": "Unnamed app 1",
+    "application": "Workday",
     "rank": 2
    },
    "section": "hours",
@@ -5698,9 +5698,9 @@
    "ci_high": null,
    "ci_low": null,
    "id": "F097",
-   "label": "Active hours in Unnamed app 2",
+   "label": "Active hours in Coupa",
    "meta": {
-    "application": "Unnamed app 2",
+    "application": "Coupa",
     "rank": 5
    },
    "section": "hours",
@@ -5717,9 +5717,9 @@
    "ci_high": null,
    "ci_low": null,
    "id": "F098",
-   "label": "Unnamed app 2: share of active hours",
+   "label": "Coupa: share of active hours",
    "meta": {
-    "application": "Unnamed app 2",
+    "application": "Coupa",
     "rank": 5
    },
    "section": "hours",
@@ -5736,9 +5736,9 @@
    "ci_high": null,
    "ci_low": null,
    "id": "F099",
-   "label": "Active hours in Unnamed app 3",
+   "label": "Active hours in Outlook",
    "meta": {
-    "application": "Unnamed app 3",
+    "application": "Outlook",
     "rank": 6
    },
    "section": "hours",
@@ -5755,9 +5755,9 @@
    "ci_high": null,
    "ci_low": null,
    "id": "F100",
-   "label": "Unnamed app 3: share of active hours",
+   "label": "Outlook: share of active hours",
    "meta": {
-    "application": "Unnamed app 3",
+    "application": "Outlook",
     "rank": 6
    },
    "section": "hours",
@@ -6265,7 +6265,7 @@
    },
    {
     "active_hours": 32.26138888888889,
-    "application": "Unnamed app 1",
+    "application": "Workday",
     "cases": 400,
     "events": 3600,
     "hours_share": 0.22883663561419273
@@ -6286,14 +6286,14 @@
    },
    {
     "active_hours": 13.78111111111111,
-    "application": "Unnamed app 2",
+    "application": "Coupa",
     "cases": 354,
     "events": 1555,
     "hours_share": 0.09775224224082218
    },
    {
     "active_hours": 13.2975,
-    "application": "Unnamed app 3",
+    "application": "Outlook",
     "cases": 354,
     "events": 1499,
     "hours_share": 0.09432188962973471
@@ -6372,11 +6372,11 @@
   "matrix": {
    "apps": [
     "ServiceNow",
-    "Unnamed app 1",
+    "Workday",
     "Excel",
     "SAP Logon",
-    "Unnamed app 2",
-    "Unnamed app 3"
+    "Coupa",
+    "Outlook"
    ],
    "column_totals": [
     33.07805555555556,
@@ -7767,7 +7767,7 @@
     "step": "Approve Request",
     "top_apps": [
      {
-      "application": "Unnamed app 1",
+      "application": "Workday",
       "events": 3491,
       "hours": 31.268333333333334
      },
@@ -7853,7 +7853,7 @@
     "step": "Receive Goods",
     "top_apps": [
      {
-      "application": "Unnamed app 2",
+      "application": "Coupa",
       "events": 1499,
       "hours": 13.290833333333333
      }
@@ -7880,7 +7880,7 @@
     "step": "Receive Invoice",
     "top_apps": [
      {
-      "application": "Unnamed app 3",
+      "application": "Outlook",
       "events": 1499,
       "hours": 13.2975
      }
@@ -7988,7 +7988,7 @@
     "step": "Reject Request",
     "top_apps": [
      {
-      "application": "Unnamed app 1",
+      "application": "Workday",
       "events": 109,
       "hours": 0.9930555555555556
      }
@@ -8042,7 +8042,7 @@
     "step": "Change Vendor Bank",
     "top_apps": [
      {
-      "application": "Unnamed app 2",
+      "application": "Coupa",
       "events": 56,
       "hours": 0.49027777777777776
      }
@@ -8067,14 +8067,14 @@
     {
      "cases": 374,
      "count": 1382,
-     "from": "Unnamed app 1",
+     "from": "Workday",
      "to": "Excel"
     },
     {
      "cases": 374,
      "count": 1379,
      "from": "Excel",
-     "to": "Unnamed app 1"
+     "to": "Workday"
     }
    ],
    "per_case_mean": 6.9025,
@@ -8684,11 +8684,11 @@
      {
       "count": 1382,
       "dst": "Excel",
-      "src": "Unnamed app 1"
+      "src": "Workday"
      },
      {
       "count": 1379,
-      "dst": "Unnamed app 1",
+      "dst": "Workday",
       "src": "Excel"
      }
     ],
@@ -8699,7 +8699,7 @@
       "events": 3688
      },
      {
-      "application": "Unnamed app 1",
+      "application": "Workday",
       "category": "",
       "events": 3600
      },
@@ -8714,12 +8714,12 @@
       "events": 2039
      },
      {
-      "application": "Unnamed app 2",
+      "application": "Coupa",
       "category": "",
       "events": 1555
      },
      {
-      "application": "Unnamed app 3",
+      "application": "Outlook",
       "category": "",
       "events": 1499
      }
@@ -8734,7 +8734,7 @@
       "per_occurrence": 4.007,
       "switches": 2761,
       "top_apps": [
-       "Unnamed app 1",
+       "Workday",
        "Excel"
       ]
      }
@@ -8755,7 +8755,7 @@
      {
       "cases": 374,
       "count": 1382,
-      "from": "Unnamed app 1",
+      "from": "Workday",
       "low_support": false,
       "median_gap": "0 s",
       "median_gap_h": 0.0,
@@ -8768,12 +8768,12 @@
       "low_support": false,
       "median_gap": "0 s",
       "median_gap_h": 0.0,
-      "to": "Unnamed app 1"
+      "to": "Workday"
      }
     ],
     "ping_pong": [
      {
-      "a": "Unnamed app 1",
+      "a": "Workday",
       "b": "Excel",
       "cases": 374,
       "count": 1379,
@@ -8781,7 +8781,7 @@
      },
      {
       "a": "Excel",
-      "b": "Unnamed app 1",
+      "b": "Workday",
       "cases": 370,
       "count": 971,
       "low_support": false
@@ -8796,7 +8796,7 @@
       "shares": {
        "Excel": 0.2628,
        "ServiceNow": 0.207,
-       "Unnamed app 1": 0.5302
+       "Workday": 0.5302
       }
      },
      {
@@ -8820,7 +8820,7 @@
       "apps_used": 1,
       "events": 1499,
       "shares": {
-       "Unnamed app 2": 1.0
+       "Coupa": 1.0
       }
      },
      {
@@ -8828,7 +8828,7 @@
       "apps_used": 1,
       "events": 1499,
       "shares": {
-       "Unnamed app 3": 1.0
+       "Outlook": 1.0
       }
      },
      {
@@ -8868,7 +8868,7 @@
       "apps_used": 1,
       "events": 109,
       "shares": {
-       "Unnamed app 1": 1.0
+       "Workday": 1.0
       }
      },
      {
@@ -8884,7 +8884,7 @@
       "apps_used": 1,
       "events": 56,
       "shares": {
-       "Unnamed app 2": 1.0
+       "Coupa": 1.0
       }
      }
     ]
@@ -8903,7 +8903,7 @@
       "share": 0.2342
      },
      {
-      "application": "Unnamed app 1",
+      "application": "Workday",
       "cases": 400,
       "category": "",
       "events": 3600,
@@ -8924,14 +8924,14 @@
       "share": 0.1295
      },
      {
-      "application": "Unnamed app 2",
+      "application": "Coupa",
       "cases": 354,
       "category": "",
       "events": 1555,
       "share": 0.0988
      },
      {
-      "application": "Unnamed app 3",
+      "application": "Outlook",
       "cases": 354,
       "category": "",
       "events": 1499,
@@ -8941,7 +8941,7 @@
     "available": true,
     "reason": null,
     "total_applications": 6,
-    "unnamed_masked": 3
+    "unnamed_masked": 0
    },
    "reason": null
   },
@@ -11494,4 +11494,4 @@
    "rows": 0
   }
  }
-}
+}

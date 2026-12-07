@@ -112,7 +112,8 @@ def _raw_apps(folder: Path) -> dict | None:
         return None
     con, mapping = src
     app_col = mapping["application"]
-    con.register("rc_names", name_table(con, app_col, scope_where(mapping)))
+    con.register("rc_names", name_table(con, app_col, scope_where(mapping),
+                                        title_col=mapping.get("window_title"), people_col=mapping.get("resource")))
     rows = con.execute(f"""
         SELECT COALESCE(n.__app_name, '(no application)'), SUM({_seconds(mapping)}) / 3600.0, COUNT(*),
                COUNT(DISTINCT CAST({quote_ident(mapping['case_id'])} AS VARCHAR))

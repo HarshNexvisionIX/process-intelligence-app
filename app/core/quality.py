@@ -164,18 +164,42 @@ def prepare(con: duckdb.DuckDBPyConnection, events_path: Path) -> dict:
 # --------------------------------------------------------------------------- #
 # The checks
 # --------------------------------------------------------------------------- #
-def check_required_fields(con, stats, cfg) -> CheckResult:
-    missing, = con.execute("""
-        SELECT COUNT(*) FILTER (WHERE case_id IS NULL OR activity IS NULL OR ts_start_raw IS NULL)
+def check_required_fields(con, stats, cfg, basis: str = "TRUE") -> CheckResult:
+    """Rows without an activity or a time are missing data. Rows without a case ID are not: in case mode (case IDs
+    in at least intake.min_case_coverage of the rows - the case rule) they are left out of the case analysis and
+    counted; they only fail the check when the case IDs fall under the rule."""
+    no_case, missing, basis_rows = con.execute(f"""
+        SELECT COUNT(*) FILTER (WHERE case_id IS NULL AND {basis}),
+               COUNT(*) FILTER (WHERE case_id IS NOT NULL AND (activity IS NULL OR ts_start_raw IS NULL)),
+               COUNT(*) FILTER (WHERE {basis})
         FROM ev""").fetchone()
-    share = missing / stats["rows"] if stats["rows"] else 1.0
+    rows = stats["rows"]
+    share = missing / rows if rows else 1.0
     status, score = grade(share, cfg["warn"], cfg["fail"])
+    # the case rule counts the rows that should carry a case (the process rows when the mapping marks them)
+    case_share = no_case / basis_rows if basis_rows else 1.0
+    rule = float(settings()["intake"]["min_case_coverage"])
+    if 1 - case_share < rule:                                   # under the case rule: not a case-ID file
+        status, score = "fail", 20
+    elif case_share > cfg["warn"] and status == "pass":         # rows left out: worth a look, never a blocker
+        status, score = "warn", 85
+    cols = {r[0] for r in con.execute("DESCRIBE ev").fetchall()}
+    filled = con.execute("SELECT COUNT(*) FILTER (WHERE activity_filled) FROM ev").fetchone()[0] \
+        if "activity_filled" in cols else 0
+    note = (f"; {filled:,} more ({pct(filled / rows)}) had no activity and took the one of the nearest "
+            "labelled event of their case") if filled and rows else ""
+    left = (f"; {no_case:,} rows ({pct(case_share)}) have no case ID and are left out of the case analysis"
+            if no_case else "")
     return CheckResult(
         "required_fields", CHECK_TITLES["required_fields"], share,
-        f"{pct(share)} of rows ({missing:,})", status, score,
-        "Rows without a case ID, activity or timestamp cannot be placed in the process.",
+        f"{pct(share)} of rows ({missing:,}){note}{left}", status, score,
+        "Rows without a case ID, activity or timestamp cannot be placed in the process."
+        + (f" Rows without a case ID are left out; with case IDs in under {rule:.0%} of the rows the file is "
+           "analysed without case IDs." if no_case else ""),
         None if status == "pass" else
-        "Ask the data owner why these fields are empty; re-extract with the missing fields filled.",
+        (f"Case IDs are in under {rule:.0%} of the rows: analyse this file with 'No case ID' on Import data."
+         if 1 - case_share < rule else
+         "Ask the data owner why these fields are empty; re-extract with the missing fields filled."),
     )
 
 
@@ -547,12 +571,30 @@ def check_repeated_steps(con, tip_share: float) -> CheckResult:
 # --------------------------------------------------------------------------- #
 # Roll-up: checks -> dimensions -> feasibility score -> band -> fix list
 # --------------------------------------------------------------------------- #
+def _case_basis(con, events_path: Path) -> str:
+    """The rows that should carry a case ID, on events.parquet: the attr_* copy of the mapping's case_rows column
+    (mapping.json beside the events); "TRUE" (every row) without one."""
+    import json as _json
+    from app.core.ingest import attribute_name
+    from app.core.mapping import case_rows_sql
+    try:
+        mapping = _json.loads((Path(events_path).parent / "mapping.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "TRUE"
+    col = (mapping.get("case_rows") or {}).get("column")
+    if not col:
+        return "TRUE"
+    have = {r[0] for r in con.execute("DESCRIBE ev").fetchall()}
+    attr = attribute_name(col)
+    return case_rows_sql(mapping, attr) if attr in have else "TRUE"
+
+
 def run_quality(con: duckdb.DuckDBPyConnection, events_path: Path) -> QualityReport:
     q = settings()["quality"]
     c = q["checks"]
     stats = prepare(con, events_path)
     checks = [
-        check_required_fields(con, stats, c["required_fields"]),
+        check_required_fields(con, stats, c["required_fields"], _case_basis(con, events_path)),
         check_timestamp_validity(con, stats, c["timestamp_validity"], q["earliest_valid_year"]),
         check_granularity(con, c["timestamp_granularity"]),
         check_ties(con, c["ordering_ties"]),

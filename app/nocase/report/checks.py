@@ -97,15 +97,23 @@ def run(folder: Path, texts: dict[str, str] | None = None) -> dict:
     check("step runs", runs == m["overall"]["step_runs"], f"{runs} vs {m['overall']['step_runs']}")
     check("repetitions", reps == m["overall"]["repetitions"], f"{reps} vs {m['overall']['repetitions']}")
     if flow:
+        # the map's transitions: step runs (one actor, one episode, one step), unlinked runs left out, then the
+        # next run of the same person's work SESSION (a new session after nocase.flow.session_gap_minutes)
+        fc = settings()["nocase"]["flow"]
+        gap = float(fc.get("session_gap_minutes") or settings()["nocase"]["episodes"]["gap_minutes"]) * 60
         pairs = {(a, b): n for a, b, n in con.execute(f"""
             WITH o AS (SELECT actor, episode_id, ts, eid, COALESCE(step, '{UNASSIGNED}') AS st,
-                              lag(COALESCE(step, '{UNASSIGNED}')) OVER (PARTITION BY actor, episode_id ORDER BY ts, eid) AS prev
+                              lag(COALESCE(step, '{UNASSIGNED}')) OVER (PARTITION BY actor, episode_id ORDER BY ts, eid) AS prev,
+                              row_number() OVER (ORDER BY actor, episode_id, ts, eid) AS rn
                        FROM __ck),
-                 r AS (SELECT actor, episode_id, st, row_number() OVER (PARTITION BY actor, episode_id ORDER BY ts, eid) k
-                       FROM o WHERE prev IS NULL OR prev <> st),
-                 x AS (SELECT * FROM r WHERE st <> '{UNASSIGNED}'),
-                 y AS (SELECT st, lead(st) OVER (PARTITION BY actor, episode_id ORDER BY k) AS nx FROM x)
-            SELECT st, nx, COUNT(*) FROM y WHERE nx IS NOT NULL AND nx <> st GROUP BY 1, 2""").fetchall()}
+                 b AS (SELECT *, SUM(CASE WHEN prev IS NULL OR prev <> st THEN 1 ELSE 0 END) OVER (ORDER BY rn) AS run FROM o),
+                 r AS (SELECT run, any_value(actor) AS actor, any_value(st) AS st, MIN(ts) AS s, MAX(ts) AS e
+                       FROM b GROUP BY run),
+                 x AS (SELECT *, lag(e) OVER (PARTITION BY actor ORDER BY s, run) AS pe FROM r WHERE st <> '{UNASSIGNED}'),
+                 z AS (SELECT *, SUM(CASE WHEN pe IS NULL OR epoch(s) - epoch(pe) > {gap} THEN 1 ELSE 0 END)
+                                 OVER (PARTITION BY actor ORDER BY s, run) AS sess FROM x),
+                 w AS (SELECT st, lead(st) OVER (PARTITION BY actor, sess ORDER BY s, run) AS nx FROM z)
+            SELECT st, nx, COUNT(*) FROM w WHERE nx IS NOT NULL AND nx <> st GROUP BY 1, 2""").fetchall()}
         top = sorted(flow.get("edges") or [], key=lambda e: -e["count"])[:int(settings()["nocase"]["checks"]["top_edges"])]
         check("top edge counts", all(pairs.get((e["src"], e["dst"])) == e["count"] for e in top), f"{len(top)} edges")
     facts = load_facts(folder)

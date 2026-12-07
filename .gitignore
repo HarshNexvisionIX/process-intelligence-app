@@ -41,3 +41,12 @@ _backup_*/
 
 # Editor settings
 .vscode/
+config/mask_words.local.txt
+
+# Local runtime folders and screenshots: never in git
+.tmp/
+Application screenshots/
+*.bak
+*.bak_*
+web_studio/node_modules/
+.streamlit/secrets.toml

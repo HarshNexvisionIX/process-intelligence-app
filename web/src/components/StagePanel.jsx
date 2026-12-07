@@ -39,7 +39,7 @@ export default function StagePanel({ jobId, step, onClose }) {
   if (d.kind === 'stage') return <section className="stage-inspector">
     <div className="stage-inspector-heading"><div><div className="stage-inspector-eyebrow"><Layers3 size={15} /> SELECTED STAGE (LEVEL 2)</div><h3>{step}</h3>
       <p>{hours(d.stage.hours)} · {fmt(d.stage.events)} events · {d.stage.actors} people</p></div><button className="icon-button" onClick={onClose} aria-label="Close"><X size={18} /></button></div>
-    <DataTable rows={d.steps} columns={[{ key: 'step', label: 'Step (Level 3)' }, { key: 'hours', label: 'Hours', digits: 1 }, { key: 'share_of_hours', label: 'Share', render: v => pct(v) }, { key: 'actors', label: 'People' }, { key: 'runs', label: 'Runs' }]} />
+    <DataTable rows={d.steps} columns={[{ key: 'step', label: 'Step (Level 3)' }, { key: 'hours', label: 'Hours', digits: 1 }, { key: 'hours_observed', label: 'Seen on screen h', digits: 1 }, { key: 'hours_inferred', label: 'Inferred h', digits: 1 }, { key: 'share_of_hours', label: 'Share', render: v => pct(v) }, { key: 'actors', label: 'People' }, { key: 'runs', label: 'Runs' }]} />
   </section>
   const s = d.step, ins = d.inside || {}
   return <section className="stage-inspector">
@@ -49,7 +49,7 @@ export default function StagePanel({ jobId, step, onClose }) {
       <button className="icon-button" onClick={onClose} aria-label="Close"><X size={18} /></button>
     </div>
     <div className="mini-kpis">
-      <div><span>Hours</span><strong>{hours(s.hours)}</strong></div><div><span>Share of hours</span><strong>{pct(s.share_of_hours)}</strong></div>
+      <div><span>Hours</span><strong>{hours(s.hours)}</strong>{s.hours_inferred > 0 && <small>{hours(s.hours_observed)} seen on screen · {hours(s.hours_inferred)} inferred (label / neighbours)</small>}</div><div><span>Share of hours</span><strong>{pct(s.share_of_hours)}</strong></div>
       <div><span>Events</span><strong>{fmt(s.events)}</strong></div><div><span>People</span><strong>{fmt(s.actors)}</strong></div>
       <div><span>Runs</span><strong>{fmt(s.runs)}</strong></div><div><span>Median run</span><strong>{fmt((s.median_run_s || 0) / 60, 1)} min</strong></div>
       <div><span>Repeated runs</span><strong>{pct(s.repetition_share)}</strong></div><div><span>App switches / run</span><strong>{fmt(s.switches_per_run, 1)}</strong></div>

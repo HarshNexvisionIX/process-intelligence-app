@@ -40,6 +40,14 @@ STAGE_RULES = [
 ]
 
 
+
+def _map_unique(values, fn):
+    """fn applied once per distinct value (a large file repeats the same few thousand texts millions of times)."""
+    import pandas as pd
+    v = pd.Series(values)
+    u = v.drop_duplicates()
+    return v.map(dict(zip(u, (fn(x) for x in u))))
+
 def semantic_stage(text) -> str:
     val = str(text) if text is not None else ""
     for label, expression in STAGE_RULES:
@@ -137,18 +145,23 @@ def _empty_payload() -> dict:
     }
 
 
-def _common(payload: dict, ev: pd.DataFrame) -> None:
+def _common(payload: dict, ev: pd.DataFrame, only_process: bool = False) -> None:
     """The parts computed the same way in both modes. ev: participant, application, date, hours, activity, title,
-    timestamp, app_type."""
+    timestamp, app_type. only_process: every figure from the Process events only (app/api/process_scope.py); the
+    Process / Non-process totals still show both, so the evidence says how much was left out."""
+    for app_type, group in ev.groupby("app_type"):
+        payload["application_type_totals"].append({"type": str(app_type), "events": int(len(group)),
+                                                   "hours": _short_number(group["hours"].sum())})
+    if only_process and ev["app_type"].eq("Process").any():
+        ev = ev[ev["app_type"].eq("Process")]
+        payload["evidence_scope"] = ("Aggregated event telemetry of PROCESS WORK ONLY (events linked to an approved "
+                                     "step); non-process work is left out. Not transaction-system ground truth")
     total_hours = float(ev["hours"].sum())
     payload["days_in_dataset"] = int(ev["date"].nunique())
     payload["event_count"] = int(len(ev))
     payload["participant_count"] = int(ev["participant"].dropna().nunique())
     payload["recorded_or_estimated_hours"] = _short_number(total_hours)
-    for app_type, group in ev.groupby("app_type"):
-        payload["application_type_totals"].append({"type": str(app_type), "events": int(len(group)),
-                                                   "hours": _short_number(group["hours"].sum())})
-    buckets = ev["application"].fillna("").map(generic_app_bucket)
+    buckets = _map_unique(ev["application"].fillna(""), generic_app_bucket)
     grouped = (ev.assign(app_class=buckets).groupby("app_class").agg(events=("hours", "size"), hours=("hours", "sum"))
                .reset_index())
     payload["application_class_totals"] = _rows_as_dicts(grouped.sort_values("events", ascending=False),
@@ -171,12 +184,12 @@ def _common(payload: dict, ev: pd.DataFrame) -> None:
                        application=ev["application"].fillna(""))
              .groupby(["application", "activity", "title"], as_index=False)
              .agg(events=("hours", "size"), hours=("hours", "sum")))
-    combo["semantic_category"] = (combo["activity"] + " " + combo["title"]).map(semantic_stage)
+    combo["semantic_category"] = _map_unique(combo["activity"] + " " + combo["title"], semantic_stage)
     act = combo.groupby("semantic_category")["events"].sum().sort_values(ascending=False)
     payload["activity_class_totals"] = [{"semantic_category": str(k), "events": int(v)} for k, v in act.items()]
     combo["category"] = [title_category(t, a, x) for t, a, x in zip(combo["title"], combo["application"],
                                                                      combo["activity"])]
-    combo["app_class"] = combo["application"].map(generic_app_bucket)
+    combo["app_class"] = _map_unique(combo["application"], generic_app_bucket)
     titles = combo.groupby(["app_class", "category"], as_index=False).agg(events=("events", "sum"),
                                                                          hours=("hours", "sum"))
     payload["title_categories"] = _rows_as_dicts(titles.sort_values("events", ascending=False),
@@ -189,15 +202,21 @@ def _nocase(folder: Path, job: dict) -> dict:
     payload = _empty_payload()
     ev, basis = events_frame(folder)
     linked = ev["step"].notna() & ev["step"].astype(str).ne("") & ev["step_label"].ne(UNASSIGNED)
+    app_type = ["Process" if a else "Non-process" for a in linked]
+    st = _studio_frame(folder)
+    if st is not None and "eid" in ev.columns and st["app_type"].isin(["Process", "Non-process"]).any():
+        # a Studio job with its own Process / Non-process split (flag column or ticked applications): the same
+        # split as its screens, matched per source row (eid)
+        app_type = ev["eid"].map(dict(zip(st["ord"], st["app_type"]))).fillna("Unclassified").tolist()
     frame = pd.DataFrame({
         "participant": ev["actor"], "application": ev["app"], "timestamp": ev["ts"],
         "date": ev["ts"].dt.date, "hours": ev["sec"].astype(float) / 3600.0,
         "activity": ev.get("action_clean"), "title": ev.get("screen_clean"),
         # ProcessLens: Process / Non-process from the user's list of process applications. Here: the event is
         # linked to an approved step of the process (Process) or not linked to any step (Non-process).
-        "app_type": ["Process" if a else "Non-process" for a in linked],
+        "app_type": app_type,
     })
-    _common(payload, frame)
+    _common(payload, frame, job.get("readout_scope") == "process")
     payload["duration_source"] = {"measured": "active time measured by the source (active_s)",
                                   "start-end": "end time minus start time of each event",
                                   "estimated": "gap to the next event of the same person, capped"}.get(basis, basis)
@@ -225,7 +244,7 @@ def _nocase(folder: Path, job: dict) -> dict:
         "median_events_per_session": _short_number(epi.median()) if len(epi) else 0}
     # ProcessLens's fixed-taxonomy navigation: category changes inside a working episode
     ordered = frame.assign(episode=ev["episode_id"].values,
-                           safe_stage=(frame["activity"].fillna("") + " " + frame["title"].fillna("")).map(semantic_stage))
+                           safe_stage=_map_unique(frame["activity"].fillna("") + " " + frame["title"].fillna(""), semantic_stage))
     ordered = ordered.sort_values(["participant", "timestamp"], kind="stable")
     old = ordered.groupby(["participant", "episode"], dropna=False)["safe_stage"].shift()
     changes = old.notna() & ordered["safe_stage"].ne(old)
@@ -239,7 +258,76 @@ def _nocase(folder: Path, job: dict) -> dict:
 
 
 # ----------------------------------------------------------------------------- case ID
+def _studio_frame(folder: Path) -> pd.DataFrame | None:
+    """A Studio job's own event view (app/api/studio.py): None for every other job."""
+    p = folder / "studio_events.parquet"
+    if not p.exists():
+        return None
+    try:
+        return pd.read_parquet(p)
+    except Exception:  # noqa: BLE001 - an unreadable file falls back to the engine's own numbers
+        return None
+
+
+def _case_studio(job: dict, st: pd.DataFrame) -> dict:
+    """Case ID, Studio job: the same hours, Process / Non-process split and map stages as the Studio screens.
+    Revisits count a return to a stage after another one (back-to-back repeats are one visit), as the map does."""
+    payload = _empty_payload()
+    ts = pd.to_datetime(st["ts"])
+    frame = pd.DataFrame({"participant": st["person"], "application": st["app"], "timestamp": ts, "date": ts.dt.date,
+                          "hours": st["hours"].astype(float), "activity": st["activity"], "title": st["title"],
+                          "app_type": st["app_type"]})
+    only = job.get("readout_scope") == "process" and frame["app_type"].eq("Process").any()
+    _common(payload, frame, only)
+    payload["duration_source"] = "as in the Studio: duration column, else end minus start, else capped gap to the next event"
+    d = st.assign(ts=ts)
+    if only:
+        d = d[frame["app_type"].eq("Process").values]
+    has = d["case_id"].notna()
+    payload["case_coverage_pct"] = round(100 * float(has.mean()), 1) if len(d) else 0.0
+    ok = has & (d["analysable"].fillna(False).astype(bool) if "analysable" in d.columns else True)
+    payload["observed_case_count"] = int(d.loc[ok, "case_id"].nunique())
+    d = (d[ok].sort_values(["case_id", "ts", "ord"], kind="stable")
+         .drop_duplicates(subset=["case_id", "activity", "ts", "person", "app", "stage"]))
+    if d.empty:
+        return payload
+    nodes = (d.groupby("stage").agg(events=("case_id", "size"), cases=("case_id", "nunique"))
+             .sort_values("events", ascending=False).head(24))
+    aliases = {str(a): f"CaseStep_{i + 1:02d}" for i, a in enumerate(nodes.index)}
+    payload["case_flow"]["nodes"] = [{"id": aliases[str(a)], "semantic_hint": semantic_stage(a),
+                                      "events": int(r.events), "case_count": int(r.cases)} for a, r in nodes.iterrows()]
+    g = d.groupby("case_id", sort=False)
+    prev, prev_t = g["stage"].shift(), g["ts"].shift()
+    move = prev.notna() & d["stage"].ne(prev)
+    t = pd.DataFrame({"source": prev[move], "target": d.loc[move, "stage"],
+                      "gap": (d.loc[move, "ts"] - prev_t[move]).dt.total_seconds() / 60.0})
+    e = (t.groupby(["source", "target"]).agg(count=("gap", "size"), median_wait_minutes=("gap", "median"))
+         .reset_index().sort_values("count", ascending=False))
+    payload["case_flow"]["edges"] = [
+        {"source": aliases[s], "target": aliases[x], "transitions": int(c), "median_gap_minutes": _short_number(w)}
+        for s, x, c, w in e[["source", "target", "count", "median_wait_minutes"]].itertuples(index=False)
+        if s in aliases and x in aliases][:40]
+    first, last = g["stage"].first().value_counts(), g["stage"].last().value_counts()
+    payload["case_flow"]["start_edges"] = [{"step_id": aliases[a], "cases": int(n)} for a, n in first.items() if a in aliases]
+    payload["case_flow"]["end_edges"] = [{"step_id": aliases[a], "cases": int(n)} for a, n in last.items() if a in aliases]
+    elapsed = (g["ts"].max() - g["ts"].min()).dt.total_seconds() / 3600
+    pp = g["person"].shift()
+    handoffs = (pp.notna() & d["person"].ne(pp)).groupby(d["case_id"]).sum()
+    # the map's visit rule: at activity level every event row is a visit (repeats are rework), else a new stage
+    act_level = "gran" in d.columns and len(d) and str(d["gran"].iloc[0]) == "activity"
+    change = pd.Series(True, index=d.index) if act_level else d["stage"].ne(prev)
+    revisits = d[change].groupby(["case_id", "stage"]).size().sub(1).clip(lower=0).groupby(level=0).sum()
+    payload["case_flow"]["case_metrics"] = {
+        "count": int(len(elapsed)), "median_elapsed_hours": _short_number(elapsed.median()),
+        "mean_handoffs": _short_number(handoffs.mean()),
+        "cases_with_revisits_pct": _short_number(revisits.reindex(elapsed.index, fill_value=0).gt(0).mean() * 100)}
+    return payload
+
+
 def _case(folder: Path, job: dict) -> dict:
+    st = _studio_frame(folder)
+    if st is not None and "stage" in st.columns:
+        return _case_studio(job, st)
     import duckdb
     from app.core.db import sql_literal
     payload = _empty_payload()
@@ -251,28 +339,32 @@ def _case(folder: Path, job: dict) -> dict:
     cols = [r[0] for r in con.execute(f"DESCRIBE SELECT * FROM read_parquet({p})").fetchall()]
     app = "application" if "application" in cols else "NULL"
     end = "ts_end" if "ts_end" in cols else "NULL"
+    act = "active_s" if "active_s" in cols else "NULL"
     df = con.execute(f"""SELECT CAST(case_id AS VARCHAR) AS case_id, CAST(activity AS VARCHAR) AS activity,
                                 ts_start, {end} AS ts_end, CAST(resource AS VARCHAR) AS resource,
-                                CAST({app} AS VARCHAR) AS application
+                                CAST({app} AS VARCHAR) AS application, CAST({act} AS DOUBLE) AS active_s
                          FROM read_parquet({p}) WHERE ts_start IS NOT NULL""").df()
-    hours = ((pd.to_datetime(df["ts_end"]) - pd.to_datetime(df["ts_start"])).dt.total_seconds().clip(lower=0)
-             .fillna(0) / 3600.0)
+    span = (pd.to_datetime(df["ts_end"]) - pd.to_datetime(df["ts_start"])).dt.total_seconds().clip(lower=0)
+    # end minus start as before; only a file without end times uses its mapped active-time column
+    use_active = float(span.fillna(0).sum()) <= 0 and bool(df["active_s"].notna().any())
+    hours = ((df["active_s"].clip(lower=0) if use_active else span).fillna(0) / 3600.0)
     # Process / Non-process, as in the no-case mode: the activity is linked to an approved step of the process
     # (Review steps) or not. Without an approved process every event stays Unclassified.
     app_type: object = "Unclassified"
-    if job.get("process"):
-        from app.core import case_steps
-        acts = sorted(df["activity"].dropna().unique().tolist())
-        if case_steps.approved_steps(job["process"]):
-            linked = {r["activity"] for r in case_steps.links(job["process"], acts) if r["step"]}
-            app_type = ["Process" if a in linked else "Non-process" for a in df["activity"]]
+    from app.api.process_scope import case_process_activities
+    linked, _basis = case_process_activities(job, sorted(df["activity"].dropna().unique().tolist()))
+    if linked is not None:
+        app_type = ["Process" if a in linked else "Non-process" for a in df["activity"]]
     frame = pd.DataFrame({"participant": df["resource"], "application": df["application"],
                           "timestamp": pd.to_datetime(df["ts_start"]), "date": pd.to_datetime(df["ts_start"]).dt.date,
                           "hours": hours, "activity": df["activity"], "title": None,
                           "app_type": app_type})
-    _common(payload, frame)
-    payload["duration_source"] = ("end time minus start time of each event" if float(hours.sum()) > 0
+    _common(payload, frame, job.get("readout_scope") == "process")
+    payload["duration_source"] = ("the active time of each event (mapped duration column)" if use_active and float(hours.sum()) > 0
+                                  else "end time minus start time of each event" if float(hours.sum()) > 0
                                   else "no event durations in the source")
+    if job.get("readout_scope") == "process" and linked is not None and frame["app_type"].eq("Process").any():
+        df = df[frame["app_type"].eq("Process").values]           # the case flow of the process steps only
     has = df["case_id"].notna() & df["case_id"].ne("")
     payload["case_coverage_pct"] = round(100 * float(has.mean()), 1) if len(df) else 0.0
     payload["observed_case_count"] = int(df.loc[has, "case_id"].nunique())
@@ -311,9 +403,33 @@ def _case(folder: Path, job: dict) -> dict:
     return payload
 
 
+_PAYLOADS: dict[str, dict] = {}
+
+
 def safe_ai_payload(folder: Path, job: dict) -> dict:
-    """The ProcessLens aggregate summary (schema_version 1.1) for this analysis."""
-    return _nocase(folder, job) if job.get("mode") == "nocase" else _case(folder, job)
+    """The ProcessLens aggregate summary (schema_version 1.1) for this analysis. One Studio build asks for it three
+    times (the AI blocks and the readout evidence): it is computed once while the dataset's files and the job do
+    not change (half a minute each on a 2.5M-row file)."""
+    import copy
+    import hashlib
+    import json as _json
+    folder = Path(folder)
+    from app.api.studio import CACHE_FILE, NOT_INPUTS
+    skip = NOT_INPUTS | {CACHE_FILE}                    # outputs and bookkeeping, written after this summary
+    parts = [_json.dumps({k: v for k, v in job.items() if k not in ("updated_at",)}, sort_keys=True, default=str)]
+    for p in sorted(folder.iterdir()) if folder.exists() else []:
+        if p.is_file() and p.name not in skip:
+            st = p.stat()
+            parts.append(f"{p.name}:{st.st_mtime_ns}:{st.st_size}")
+    key = hashlib.sha256("|".join(parts).encode()).hexdigest()
+    if key not in _PAYLOADS:
+        from app.api.server import _HEAVY            # one heavy computation at a time in the app (memory)
+        with _HEAVY:
+            if key not in _PAYLOADS:
+                if len(_PAYLOADS) > 8:
+                    _PAYLOADS.clear()
+                _PAYLOADS[key] = _nocase(folder, job) if job.get("mode") == "nocase" else _case(folder, job)
+    return copy.deepcopy(_PAYLOADS[key])
 
 
 # ----------------------------------------------------------------------------- ProcessLens: compact map summary
@@ -402,7 +518,9 @@ def build_transformation_context(payload: dict, extra: list[dict] | None = None)
 
     add("E01", "Data footprint", f'{events:,} analyzed events across {participants:,} participants and '
         f'{int(payload.get("days_in_dataset") or 0)} observed dates.', events > 0,
-        "Observed dates are not proof of full-time attendance.")
+        "Observed dates are not proof of full-time attendance."
+        + (" Process work only: events not linked to an approved step are left out (see E03)."
+           if "PROCESS WORK ONLY" in str(payload.get("evidence_scope")) else ""))
     add("E02", "Work duration", f"{total_hours:,.1f} source-recorded or gap-estimated hours.", total_hours > 0,
         "Duration definitions and overlap must be validated; these are not recoverable hours.")
     add("E03", "Application classification", f"{process_hours:,.1f} process hours; {nonprocess_hours:,.1f} "

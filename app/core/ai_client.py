@@ -56,7 +56,7 @@ class AIUnavailable(Exception):
         super().__init__("; ".join(reasons) or "no AI provider is configured")
 
     def short(self) -> str:
-        return "; ".join(self.reasons[:4]) or "no AI provider is configured"
+        return "; ".join(dict.fromkeys(self.reasons)) or "no AI provider is configured"   # every provider's reason
 
 
 @dataclass
@@ -226,7 +226,7 @@ def _wait_for_minute(p: dict, tokens: int) -> str | None:
     if not rpm and not tpm:
         return None
     window = _windows.setdefault(p["key"], deque())
-    max_wait = float(settings()["ai"]["max_wait_seconds"])
+    max_wait = float(settings()["ai"].get("window_wait_seconds", settings()["ai"]["max_wait_seconds"]))
     while True:
         now = _now()
         while window and now - window[0][0] >= 60:
@@ -269,6 +269,28 @@ def _status(err) -> int | None:
     return getattr(err, "status_code", None) or getattr(getattr(err, "response", None), "status_code", None)
 
 
+def _detail(err) -> str:
+    """The provider's own short reason for a refused request ("json_validate_failed", "context_length_exceeded"),
+    so the screen says why and not only the code. Only the error code or the first words of its message."""
+    body = getattr(err, "body", None)
+    e = body.get("error", body) if isinstance(body, dict) else None
+    if isinstance(e, dict):
+        txt = str(e.get("code") or e.get("type") or e.get("message") or "")
+    else:
+        txt = str(getattr(err, "message", "") or "")
+    txt = re.sub(r"\s+", " ", txt).strip()
+    return txt[:120]
+
+
+def _json_refused(err) -> bool:
+    """The provider refused its own answer because it was not valid JSON in JSON mode (Groq: json_validate_failed;
+    a long answer cut off at the output limit does this too). Asked again without JSON mode, the app reads the JSON
+    from the text itself."""
+    body = getattr(err, "body", None)
+    text = (json.dumps(body) if isinstance(body, (dict, list)) else str(body or "")) + " " + str(getattr(err, "message", ""))
+    return "json_validate" in text.lower() or ("json" in text.lower() and "fail" in text.lower())
+
+
 def _retry_after(err) -> float | None:
     headers = getattr(getattr(err, "response", None), "headers", None) or {}
     try:
@@ -277,7 +299,7 @@ def _retry_after(err) -> float | None:
         return None
 
 
-def _send(p: dict, messages: list[dict], json_expected: bool, max_output: int | None):
+def _send(p: dict, messages: list[dict], json_expected: bool, max_output: int | None):   # noqa: C901
     kwargs = {"model": p["model"], "messages": messages, "temperature": settings()["ai"]["temperature"]}
     if max_output:
         kwargs["max_tokens"] = int(max_output)
@@ -307,14 +329,19 @@ def _try_provider(p: dict, messages, json_expected, max_output, task, tokens) ->
     Retry-After when given, else 2, 4, 8 ... s; never longer than ai.max_wait_seconds), one retry on 5xx or timeout."""
     errors: list[str] = []
     retries = int(settings()["ai"].get("rate_limit_retries", 2))
-    for attempt in range(1, retries + 2):
+    json_mode = json_expected
+    for attempt in range(1, max(retries, int(settings()["ai"].get("server_error_retries", 1))) + 2):
         start = _now()
         _pace(p)
         try:
-            reply = _send(p, messages, json_expected, max_output)
+            reply = _send(p, messages, json_mode, max_output)
         except Exception as err:  # noqa: BLE001 - every failure is a reason, never a crash
             code = _status(err)
             name = type(err).__name__
+            if code == 400 and json_mode and p.get("json_mode") and _json_refused(err):
+                errors.append(f"{p['key']}: 400 ({_detail(err) or 'invalid JSON'}), asking again without JSON mode")
+                json_mode = False
+                continue
             if code == 429:
                 wait = _retry_after(err)
                 limit = float(settings()["ai"]["max_wait_seconds"])
@@ -332,12 +359,17 @@ def _try_provider(p: dict, messages, json_expected, max_output, task, tokens) ->
                                        "settings")
                 errors.append(_rejected[p["key"]])
             elif (code and code >= 500) or "Timeout" in name or "Connection" in name:
-                if attempt == 1:
-                    errors.append(f"{p['key']}: {code or name}, retrying")
+                # busy / overloaded (503) or a timeout: wait a little and try again (ai.server_error_retries)
+                tries = int(settings()["ai"].get("server_error_retries", 1))
+                wait = min(float(settings()["ai"]["max_wait_seconds"]), 2.0 ** attempt)
+                if attempt <= tries:
+                    errors.append(f"{p['key']}: {code or name}, retrying in {wait:.0f} s")
+                    _sleep(wait)
                     continue
                 errors.append(f"{p['key']}: {code or name}")
             else:
-                errors.append(f"{p['key']}: {code or name}")
+                why = _detail(err)
+                errors.append(f"{p['key']}: {code or name}" + (f" ({why})" if why else ""))
             log.info("AI call failed: task=%s provider=%s model=%s tokens_est=%s outcome=%s",
                      task, p["key"], p["model"], tokens, errors[-1])
             return None, errors
@@ -350,6 +382,21 @@ def _try_provider(p: dict, messages, json_expected, max_output, task, tokens) ->
                  task, p["key"], p["model"], tokens, latency)
         return AIResult(text, p["key"], p["model"], attempt, tokens, out_tokens, latency, errors), errors
     return None, errors
+
+
+def _fit_output(p: dict, messages: list[dict], max_output: int | None, tokens: int) -> tuple[int | None, int]:
+    """A request just over a provider's per-minute or context token limit only because of its answer budget: the
+    answer budget is trimmed to fit, when at least ai.min_fit_output_share of it stays (a request of 8,002 tokens
+    against a limit of 8,000 still goes). Returns (answer budget, counted tokens)."""
+    lim = p.get("limits") or {}
+    caps = [int(x) for x in (lim.get("tpm"), p.get("context_tokens")) if x]
+    if not caps or tokens <= min(caps):
+        return max_output, tokens
+    out = int(max_output if max_output is not None else settings()["ai"]["max_output_tokens"])
+    room = min(caps) - (tokens - out)
+    if room >= out * float(settings()["ai"].get("min_fit_output_share", 0.75)):
+        return room, tokens - out + room
+    return max_output, tokens
 
 
 def complete(task: str, messages: list[dict], json_expected: bool = True, max_output_tokens: int | None = None,
@@ -378,12 +425,13 @@ def complete(task: str, messages: list[dict], json_expected: bool = True, max_ou
             if p["key"] in _rejected:                # a key or model refused earlier in this session
                 fallback.append(why)
             continue
-        why = over_budget(p, tokens) or _wait_for_minute(p, tokens)
+        p_out, p_tokens = _fit_output(p, messages, max_output_tokens, tokens)
+        why = over_budget(p, p_tokens) or _wait_for_minute(p, p_tokens)
         if why:
             reasons.append(why)
             fallback.append(why)
             continue
-        result, errors = _try_provider(p, messages, json_expected, max_output_tokens, task, tokens)
+        result, errors = _try_provider(p, messages, json_expected, p_out, task, p_tokens)
         if result is not None:
             result.errors = fallback + result.errors
             return result

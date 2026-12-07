@@ -295,7 +295,8 @@ def screen_activity_table(con: duckdb.DuckDBPyConnection, app_col: str | None, t
     for a, _, n in rows:
         if a is not None:
             per_app[a] = per_app.get(a, 0) + n
-    numbers = apps.number_unnamed(list(per_app.items()), the_map) if app_col else {}
+    # the same names as the converted events (apps.shown_names: map, then window titles, then "Unnamed app N")
+    shown = apps.shown_names(con, app_col, "TRUE", the_map, title_col, user_col, view=base) if app_col else {}
     min_count = int(cfg["min_count"])
     min_users = int(cfg["min_users_for_phrase"])
     phrase_events: dict[str, int] = {}
@@ -308,7 +309,7 @@ def screen_activity_table(con: duckdb.DuckDBPyConnection, app_col: str | None, t
     kept = {p for p, n in phrase_events.items()
             if not _phrase_is_person(p) and n >= min_count and len(phrase_users[p]) >= min_users
             and p.lower() not in sensitive}
-    labelled = [(a, k, _screen_label(apps.resolve(a, the_map, numbers) if a else None, k, kept), n)
+    labelled = [(a, k, _screen_label(shown.get(a, a) if a else None, k, kept), n)
                 for a, k, n in rows]
     totals: dict[str, int] = {}
     for _, _, label, n in labelled:

@@ -33,7 +33,10 @@ AIMAP = {"headline": "Prepare, calculate, post", "explanation": "A short hypothe
          "proposed_edges": [{"source": "S1", "target": "S2", "rationale": "r"}], "confidence": "Low"}
 
 
-STAGE_AI = {"stage_business_summary": "People prepare and check the model.",
+STAGE_AI = {"step_summary": "2 people prepare and check the model in Excel.",
+            "summary_evidence": [{"point": "Most time is on the model screen", "data": "Excel · Model: 10 events"},
+                                 {"point": "Two people do it", "data": "2 people"}],
+            "stage_business_summary": "People prepare and check the model.",
             "key_work_patterns": [{"title": "Model work", "business_meaning": "m", "application_roles": "a", "evidence_patterns": "e"}],
             "proposed_level4_steps": [{"name": "Prepare", "rationale": "r", "supporting_evidence": "s"}],
             "possible_friction_points": ["f"], "questions_for_sme": ["q"], "confidence": "Low",

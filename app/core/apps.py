@@ -41,13 +41,16 @@ def map_path() -> Path:
 # --------------------------------------------------------------------------- #
 # Masked values and names
 # --------------------------------------------------------------------------- #
+PLACEHOLDERS = {"-", "--", "---", ".", "?", "0", "na", "n/a", "#n/a", "null", "none", "nan", "unknown", "(blank)"}
+
+
 def is_masked(value) -> bool:
     """True for hashes, UUIDs and values without letters (patterns in settings: apps.masked_patterns)."""
     if value is None:
         return False
     text = str(value).strip()
-    if not text:
-        return False
+    if not text or text.lower() in PLACEHOLDERS:
+        return False           # an empty-looking value ("-", "0", "N/A") is a missing name, not a masked one
     return any(re.fullmatch(p, text) for p in settings()["apps"]["masked_patterns"])
 
 
@@ -56,7 +59,21 @@ def number_unnamed(counts: list[tuple[str, int]], the_map: dict) -> dict[str, in
     unnamed = [(raw, n) for raw, n in counts
                if is_masked(raw) and not (the_map.get(raw) or {}).get("real_name")]
     unnamed.sort(key=lambda x: (-x[1], x[0]))
-    return {raw: i for i, (raw, _) in enumerate(unnamed, 1)}
+    # A value the export already numbered ("Unnamed app 3") keeps its number, so the names match the source.
+    label = re.escape(str(settings()["apps"]["unnamed_label"]))
+    out = {}
+    for raw, _ in unnamed:
+        m = re.fullmatch(rf"(?i)\s*{label}\s*(\d+)\s*", raw)
+        if m:
+            out[raw] = int(m.group(1))
+    used, i = set(out.values()), 0
+    for raw, _ in unnamed:
+        if raw not in out:
+            i += 1
+            while i in used:
+                i += 1
+            out[raw] = i
+    return out
 
 
 def resolve(raw_value, the_map: dict, unnamed_numbers: dict) -> str | None:
@@ -213,22 +230,158 @@ def category_of(name: str, the_map: dict | None = None) -> str:
 # --------------------------------------------------------------------------- #
 # The applications of the current dataset
 # --------------------------------------------------------------------------- #
-def app_counts(con: duckdb.DuckDBPyConnection, app_col: str, where: str = "TRUE") -> list[tuple[str, int]]:
+def app_counts(con: duckdb.DuckDBPyConnection, app_col: str, where: str = "TRUE",
+               view: str = SOURCE_VIEW) -> list[tuple[str, int]]:
     """(raw value, events) per application value in the `src` view (rows matching `where`)."""
     q = quote_ident(app_col)
     return con.execute(
-        f"SELECT CAST({q} AS VARCHAR) AS v, COUNT(*) FROM {SOURCE_VIEW} "
+        f"SELECT CAST({q} AS VARCHAR) AS v, COUNT(*) FROM {view} "
         f"WHERE {q} IS NOT NULL AND ({where}) GROUP BY v ORDER BY 2 DESC, v").fetchall()
 
 
-def name_table(con: duckdb.DuckDBPyConnection, app_col: str, where: str = "TRUE",
-               the_map: dict | None = None) -> pd.DataFrame:
-    """raw value -> shown name for every application in the rows to convert (used by normalise)."""
-    the_map = load_map() if the_map is None else the_map
-    counts = app_counts(con, app_col, where)
+_SEP_RE = re.compile(r"\s+[-\u2013\u2014|:]\s+")
+
+
+class _Sep:
+    """Splits a title into its parts ("Inbox - - Outlook" -> Inbox, Outlook), each stripped of separators."""
+    @staticmethod
+    def split(title: str) -> list[str]:
+        return [p for p in (x.strip(" -\u2013\u2014|:\u00b7") for x in _SEP_RE.split(title)) if p]
+
+
+_SEP = _Sep()
+
+
+def _segment_ok(text: str, generic: set[str], max_len: int) -> bool:
+    t = text.strip()
+    return (2 <= len(t) <= max_len and bool(re.search(r"[A-Za-z]{2}", t)) and t.lower() not in generic
+            and not re.search(r"[#<>\u2026]|\.\.\.", t)
+            and not re.search(r"\d{4,}", t) and not is_masked(t))
+
+
+def _known(segment: str, known: list[str]) -> bool:
+    low = segment.lower()
+    return any(k == low or low.startswith(k + " ") for k in known)
+
+
+def title_names(con: duckdb.DuckDBPyConnection, app_col: str, title_col: str, where: str,
+                values: list[str], people_col: str | None = None, view: str = SOURCE_VIEW) -> dict[str, dict]:
+    """The real name of masked applications, read from their own window titles (apps.title_names in settings).
+
+    {raw value: {"name": str | None, "hint": str}}. `name` is set when the data shows it clearly:
+      * the same last part ends many different titles ("View Worker - ... - Workday" -> "Workday"), or
+      * one title that is not a generic screen word dominates ("Exion v2").
+    Otherwise `hint` holds the application's main screens ("PO Matching Verification, Storage"), shown next
+    to "Unnamed app N" so people can recognise it. Only segments used often (a share of the application's
+    events, and seen by several people when a user column is mapped) are considered, so a person's name in a
+    title is never taken."""
+    cfg = settings()["apps"].get("title_names") or {}
+    if not values or not cfg.get("enabled", True):
+        return {}
+    generic = {str(w).lower() for w in cfg.get("generic_titles") or []}
+    max_len, min_share = int(cfg.get("max_length", 40)), float(cfg.get("min_share", 0.3))
+    min_distinct, dominant = int(cfg.get("min_distinct_titles", 3)), float(cfg.get("dominant_share", 0.6))
+    hint_share, hints_max = float(cfg.get("hint_min_share", 0.05)), int(cfg.get("hint_screens", 2))
+    min_people = int(cfg.get("min_people", 3)) if people_col else 0
+    known = [str(k).lower() for k in cfg.get("known_apps") or []]
+    q, t = quote_ident(app_col), quote_ident(title_col)
+    who = f"COUNT(DISTINCT {quote_ident(people_col)})" if people_col else "0"
+    con.register("__title_apps", pd.DataFrame({"v": values}))
+    rows = con.execute(f"""
+        SELECT v, title, n, people FROM (
+            SELECT CAST({q} AS VARCHAR) AS v, CAST({t} AS VARCHAR) AS title, COUNT(*) AS n, {who} AS people,
+                   row_number() OVER (PARTITION BY CAST({q} AS VARCHAR) ORDER BY COUNT(*) DESC, CAST({t} AS VARCHAR)) AS rn
+            FROM {view} WHERE {t} IS NOT NULL AND ({where})
+              AND CAST({q} AS VARCHAR) IN (SELECT v FROM __title_apps) GROUP BY 1, 2)
+        WHERE rn <= {int(cfg.get("titles_per_app", 400))}""").fetchall()
+    con.unregister("__title_apps")
+    by_app: dict[str, list[tuple[str, int, int]]] = {}
+    for v, title, n, people in rows:
+        by_app.setdefault(v, []).append((clean_title(title), int(n), int(people or 0)))
+    out = {}
+    for v, titles in by_app.items():
+        total = sum(t[1] for t in titles) or 1
+        # The application's name is the part that stays the same at the END ("Report.xlsx - Excel") or at the
+        # START ("Workday - Approvals ...") of many different titles. A known application name wins a tie, then
+        # the end (the usual window-title convention).
+        ends: dict[tuple[str, str], list[int]] = {}
+        for title, n, _p in titles:
+            parts = _SEP.split(title)
+            if len(parts) >= 2:
+                for pos, seg in (("end", parts[-1]), ("start", parts[0])):
+                    e = ends.setdefault((pos, seg), [0, 0])
+                    e[0] += n
+                    e[1] += 1
+        ok = [(pos, seg, n, d) for (pos, seg), (n, d) in ends.items()
+              if n / total >= min_share and d >= min_distinct and _segment_ok(seg, generic, max_len)]
+        ok.sort(key=lambda x: (not _known(x[1], known), x[0] != "end", -x[2], x[1]))
+        name = ok[0][1] if ok else None
+        if not name and known:
+            # a known application name that appears as a part of a few of its titles ("Vetting - v2 - Power Apps")
+            hits: dict[str, int] = {}
+            for title, _n, _p in titles:
+                for seg in set(_SEP.split(title)):
+                    if _known(seg, known) and _segment_ok(seg, generic, max_len):
+                        hits[seg] = hits.get(seg, 0) + 1
+            best = max(hits.items(), key=lambda kv: (kv[1], kv[0]), default=None)
+            if best and best[1] >= int(cfg.get("known_min_titles", 2)):
+                name = best[0]
+        if not name and (titles and titles[0][1] / total >= dominant and titles[0][2] >= min_people
+              and _segment_ok(titles[0][0], generic, max_len)):
+            name = titles[0][0]
+        # Hint: the most used readable title parts (any position), as a share of the events that have one.
+        segs: dict[str, list[int]] = {}
+        for title, n, people in titles:
+            for seg in {x.strip() for x in _SEP.split(title)}:
+                if seg != name and _segment_ok(seg, generic, max_len):
+                    e = segs.setdefault(seg, [0, 0])
+                    e[0] += n
+                    e[1] = max(e[1], people)
+        readable = sum(n for title, n, _p in titles
+                       if any(x.strip() in segs for x in _SEP.split(title))) or 1
+        hint = [seg for seg, (n, people) in sorted(segs.items(), key=lambda kv: (-kv[1][0], kv[0]))
+                if n / readable >= hint_share and people >= min_people][:hints_max]
+        out[v] = {"name": name, "hint": ", ".join(hint)}
+    return out
+
+
+def shown_names(con: duckdb.DuckDBPyConnection, app_col: str, where: str = "TRUE", the_map: dict | None = None,
+                title_col: str | None = None, people_col: str | None = None,
+                view: str = SOURCE_VIEW, hints: bool = False) -> dict[str, str]:
+    """raw value -> the name shown everywhere (the one rule for ingest, the report checks and derived screens).
+
+    A masked value gets, in this order: the name saved in the app map, the name its own window titles show
+    (title_names, when a title column is mapped), else "Unnamed app N" - with its main screens in brackets when
+    `hints` (no-case mode, where the cleaned screens are shown anyway; the case mode never writes title text)."""
+    the_map = dict(load_map() if the_map is None else the_map)
+    counts = app_counts(con, app_col, where, view)
+    found: dict[str, dict] = {}
+    if title_col:
+        open_ = [raw for raw, _ in counts if is_masked(raw) and not (the_map.get(raw) or {}).get("real_name")]
+        try:
+            found = title_names(con, app_col, title_col, where, open_, people_col, view)
+        except Exception:  # noqa: BLE001 - names from titles are a help, never a failure
+            found = {}
+    for raw, f in found.items():
+        if f.get("name"):
+            the_map[raw] = {"real_name": f["name"]}
     numbers = number_unnamed(counts, the_map)
-    return pd.DataFrame({"__app_raw": [raw for raw, _ in counts],
-                         "__app_name": [resolve(raw, the_map, numbers) for raw, _ in counts]})
+    out = {}
+    for raw, _ in counts:
+        shown = resolve(raw, the_map, numbers)
+        hint = (found.get(raw) or {}).get("hint")
+        if hints and hint and raw in numbers:
+            shown = f"{shown} ({hint})"
+        out[raw] = shown
+    return out
+
+
+def name_table(con: duckdb.DuckDBPyConnection, app_col: str, where: str = "TRUE",
+               the_map: dict | None = None, title_col: str | None = None,
+               people_col: str | None = None, hints: bool = False) -> pd.DataFrame:
+    """raw value -> shown name for every application in the rows to convert (used by normalise)."""
+    names = shown_names(con, app_col, where, the_map, title_col, people_col, hints=hints)
+    return pd.DataFrame({"__app_raw": list(names), "__app_name": list(names.values())})
 
 
 def app_inventory(con: duckdb.DuckDBPyConnection, app_col: str, title_col: str | None = None,
@@ -276,6 +429,9 @@ def inventory_summary(inv: pd.DataFrame) -> dict:
     masked = inv[inv["masked"]] if len(inv) else inv
     unnamed = masked[masked["real_name"].fillna("").str.strip() == ""] if len(masked) else masked
     total = int(inv["events"].sum()) if len(inv) else 0
+    unnamed_share = (int(unnamed["events"].sum()) / total) if total else 0.0
     return {"applications": len(inv), "masked": len(masked), "mapped": len(masked) - len(unnamed),
-            "unnamed_share": (int(unnamed["events"].sum()) / total) if total else 0.0,
+            "unnamed_share": unnamed_share,
+            # ask for names only when unnamed masked values carry a real share of the events
+            "ask": bool(len(unnamed)) and unnamed_share >= float(settings()["apps"].get("ask_min_unnamed_share", 0.01)),
             "unnamed": unnamed["raw_value"].tolist()}

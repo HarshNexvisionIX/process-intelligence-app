@@ -61,10 +61,19 @@ def extract_text(file_name: str, data: bytes) -> str:
     ext = Path(file_name).suffix.lower()
     if ext == ".docx":
         import docx
+        from docx.table import Table
+        from docx.text.paragraph import Paragraph
         doc = docx.Document(io.BytesIO(data))
-        parts = [p.text for p in doc.paragraphs]
-        for table in doc.tables:
-            parts += [" | ".join(c.text for c in row.cells) for row in table.rows]
+        parts = []
+        # paragraphs and tables in reading order (a table of roles or systems stays under its heading)
+        for el in doc.element.body.iterchildren():
+            tag = el.tag.rsplit("}", 1)[-1]
+            if tag == "p":
+                parts.append(Paragraph(el, doc).text)
+            elif tag == "tbl":
+                for row in Table(el, doc).rows:
+                    cells = list(dict.fromkeys(c.text.strip() for c in row.cells))      # merged cells repeat
+                    parts.append(" | ".join(c for c in cells if c))
         return "\n".join(p for p in parts if p.strip())
     if ext == ".pdf":
         from pypdf import PdfReader

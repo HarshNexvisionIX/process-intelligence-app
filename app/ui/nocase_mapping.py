@@ -37,7 +37,17 @@ def _values(con, column: str) -> list[str]:
 _HINTS = {"ts_end": ("end", "end_time", "ended", "finish", "stop"),
           "action": ("action", "click", "activity_alias", "ui_action", "event_type"),
           "screen": ("screen", "simplified_title", "page", "form"),
-          "active_s": ("active_time", "active", "duration", "duration_s", "duration_sec", "seconds")}
+          "active_s": ("active_time", "active", "duration", "duration_s", "duration_sec", "seconds"),
+          "wait_s": ("wait_time", "waiting_time", "wait_s", "wait"),
+          "run_id": ("abstraction_instance_id", "step_instance_id", "task_instance_id", "activity_instance_id")}
+
+# Process levels already in the export (a task-mining tool's labels): Level 3 is the step, so it must never be
+# missed - without it every screen has to be guessed. Exact names after removing spaces, "_" and "-".
+_LEVELS = {"l1": ("level1processname", "processlevel1", "level1", "l1", "level1name"),
+           "l2": ("level2processname", "processlevel2", "level2", "l2", "level2name"),
+           "l3": ("level3processname", "processlevel3", "level3", "l3", "level3name"),
+           "l4": ("level4processname", "processlevel4", "level4", "l4", "level4name"),
+           "l5": ("level5processname", "processlevel5", "level5", "l5", "level5name")}
 
 
 _NAMED = {"ts": ("timestamp", "date_time", "datetime", "time", "start", "start_time", "begin", "ts"),
@@ -66,14 +76,30 @@ def suggestions(con, prof) -> dict[str, str]:
             out[std] = r[key]
     if "text" not in out and r.get("text") and r["text"][0] not in out.values():
         out["text"] = r["text"][0]
+    for std, words in _LEVELS.items():
+        hit = next((c.name for c in prof.columns if "".join(ch for ch in c.name.lower() if ch.isalnum()) in words
+                    and c.name not in out.values()), None)
+        if hit:
+            out[std] = hit
     used = set(out.values())
-    numeric = {c.name for c in prof.columns if c.dtype.startswith(("DOUBLE", "FLOAT", "DECIMAL", "INT", "BIGINT"))}
+    def _num_text(col) -> bool:            # a CSV is read as text: numbers written as text count as numbers
+        vals = [str(v).strip() for v in (col.samples or []) if str(v).strip()]
+        try:
+            return bool(vals) and all(float(v) is not None for v in vals)
+        except ValueError:
+            return False
+    numeric = {c.name for c in prof.columns if c.dtype.startswith(("DOUBLE", "FLOAT", "DECIMAL", "INT", "BIGINT"))
+               or _num_text(c)}
     for std, words in _HINTS.items():
         for c in prof.columns:
             n = c.name.lower()
-            if c.name in used or (std == "active_s" and c.name not in numeric):
+            if c.name in used or (std in ("active_s", "wait_s") and c.name not in numeric):
                 continue
-            if n in words or any(len(w) >= 5 and w in n for w in words) or n.split("_")[0] in words:
+            # a hint must START a word of the name ("ScreenName", "click_label", "ui_action"), not sit inside one:
+            # "abstraction_instance_id" holds the letters of "action" but is not a click column
+            tokens = [x.lower() for x in re.split(r"[^A-Za-z0-9]+|(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", c.name) if x]
+            if n in words or any(any(tok == w or (len(w) >= 5 and tok.startswith(w)) for tok in tokens)
+                                 or ("_" in w and w in n) for w in words) or n.split("_")[0] in words:
                 if std == "ts_end" and not c.ts_format:
                     continue
                 out[std] = c.name

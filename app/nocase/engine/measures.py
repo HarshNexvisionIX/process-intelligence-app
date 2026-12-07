@@ -31,6 +31,24 @@ def _cfg() -> dict:
     return settings()["nocase"]["measures"]
 
 
+def event_seconds(folder: Path, ev: pd.DataFrame) -> tuple[pd.Series, object]:
+    """Seconds of work per event, the measures' rule (also used for any preview that must show the same hours):
+    measured active time; else end - start when most events have an end; else the gap to the actor's next event,
+    capped. `ev` must be sorted by actor, ts, eid. Returns (seconds, basis: True / "start-end" / False)."""
+    from app.nocase import profile
+    caps = profile.load(folder) or {}
+    measured = (caps.get("time") or {}).get("active_time") == "measured"
+    span = ((ev["ts_end"] - ev["ts"]).dt.total_seconds().clip(lower=0) if "ts_end" in ev.columns
+            and ev["ts_end"].notna().mean() >= float(_cfg()["end_time_min_share"]) else None)
+    if measured:
+        return ev["active_s"].fillna(0.0).astype(float), measured
+    if span is not None:              # an end time per event (window trackers): the time from start to end
+        return span.fillna(0.0), "start-end"
+    nxt = ev.groupby(ev["actor"].fillna(""), sort=False)["ts"].shift(-1)
+    gap = (nxt - ev["ts"]).dt.total_seconds()
+    return gap.clip(lower=0, upper=float(_cfg()["estimate_cap_seconds"])).fillna(0.0), measured
+
+
 def events_frame(folder: Path) -> tuple[pd.DataFrame, str]:
     """The events with sec (seconds of work), step label, masked actor; and the time basis."""
     from app.nocase import profile
@@ -39,26 +57,15 @@ def events_frame(folder: Path) -> tuple[pd.DataFrame, str]:
     path = (folder / CLEAN_FILE).as_posix()
     cols = [r[0] for r in con.execute(f"DESCRIBE SELECT * FROM read_parquet({sql_literal(path)})").fetchall()]
     want = [c for c in ("eid", "ts", "ts_end", "actor", "app", "step", "stage", "activity", "activity_l5", "active_s",
-                        "is_generic", "episode_id", "step_source", "unit_id", "screen_clean", "action_clean")
+                        "is_generic", "episode_id", "step_source", "step_status", "unit_id", "screen_clean", "action_clean",
+                        "evidence")
             if c in cols]
     ev = con.execute(f"SELECT {', '.join(want)} FROM read_parquet({sql_literal(path)}) ORDER BY eid").df()
-    for c in ("step", "stage", "activity", "episode_id", "step_source", "activity_l5"):
+    for c in ("step", "stage", "activity", "episode_id", "step_source", "step_status", "activity_l5", "evidence"):
         if c not in ev.columns:
             ev[c] = None
-    caps = profile.load(folder) or {}
-    measured = (caps.get("time") or {}).get("active_time") == "measured"
     ev = ev.sort_values(["actor", "ts", "eid"], na_position="last", kind="stable").reset_index(drop=True)
-    span = ((ev["ts_end"] - ev["ts"]).dt.total_seconds().clip(lower=0) if "ts_end" in ev.columns
-            and ev["ts_end"].notna().mean() >= float(_cfg()["end_time_min_share"]) else None)
-    if measured:
-        ev["sec"] = ev["active_s"].fillna(0.0).astype(float)
-    elif span is not None:            # an end time per event (window trackers): the time from start to end
-        ev["sec"] = span.fillna(0.0)
-        measured = "start-end"
-    else:
-        nxt = ev.groupby(ev["actor"].fillna(""), sort=False)["ts"].shift(-1)
-        gap = (nxt - ev["ts"]).dt.total_seconds()
-        ev["sec"] = gap.clip(lower=0, upper=float(_cfg()["estimate_cap_seconds"])).fillna(0.0)
+    ev["sec"], measured = event_seconds(folder, ev)
     ev["step_label"] = ev["step"].fillna(UNASSIGNED)
     ev["app_label"] = ev["app"].fillna(NO_APP)
     hrs = ev.groupby(ev["actor"].fillna(""))["sec"].sum()
@@ -79,7 +86,7 @@ def runs_frame(ev: pd.DataFrame) -> pd.DataFrame:
     g = ev.groupby("run_no", sort=True)
     runs = pd.DataFrame({"actor": g["actor"].first(), "actor_mask": g["actor_mask"].first(),
                          "episode_id": g["episode_id"].first(), "step": g["step_label"].first(),
-                         "start": g["ts"].min(), "events": g.size(), "sec": g["sec"].sum(),
+                         "start": g["ts"].min(), "end": g["ts"].max(), "events": g.size(), "sec": g["sec"].sum(),
                          "apps": g["app"].nunique(), "switches": g["switch"].sum()})
     runs["seq"] = runs.groupby(["actor", "episode_id", "step"], dropna=False).cumcount()
     runs["is_repeat"] = runs["seq"] > 0
@@ -142,12 +149,22 @@ def build(folder: Path, process: str | None = None) -> dict:
     total_sec = float(ev["sec"].sum())
     order = step_order(ev, process)
     c = _cfg()
+    observed_sources = set(c.get("observed_sources") or ["source_label", "rule"])
     # per step
     steps = []
     for s in order:
         d = ev[ev["step_label"] == s]
         r = runs[runs["step"] == s]
         src = d.groupby(d["step_source"].fillna("unassigned"))["sec"].sum() / 3600
+        # observed: backed by what the screen shows (evidence tiers, engine/tiers.py) or, for runs made before the
+        # tiers existed, the export's own label or a confirmed rule; inferred: the label alone or the neighbours
+        if d["evidence"].notna().any():
+            from app.nocase.engine.tiers import SEEN
+            seen = d["evidence"].isin(SEEN) & ~d["step_status"].isin(["inferred", "inferred_from_unit"])
+            obs = float(d.loc[seen, "sec"].sum() / 3600)
+        else:
+            obs = float(d.loc[d["step_source"].isin(observed_sources), "sec"].sum() / 3600)
+        tier_h = (d.groupby(d["evidence"].fillna("unknown"))["sec"].sum() / 3600) if d["evidence"].notna().any() else None
         apps = d.groupby("app_label")["sec"].sum().sort_values(ascending=False)
         steps.append({"step": s, "stage": d["stage"].dropna().iloc[0] if d["stage"].notna().any() else None,
                       "events": int(len(d)), "actors": int(d["actor"].nunique()),
@@ -159,7 +176,13 @@ def build(folder: Path, process: str | None = None) -> dict:
                       "switches": int(r["switches"].sum()),
                       "switches_per_run": round(float(r["switches"].mean()), 6) if len(r) else 0.0,
                       "top_apps": [{"app": a, "hours": round(float(h / 3600), 6)} for a, h in apps.head(2).items()],
-                      "hours_by_source": {k: round(float(v), 6) for k, v in src.items()}})
+                      "hours_by_source": {k: round(float(v), 6) for k, v in src.items()},
+                      # observed: the export's own label or a confirmed rule; inferred: carried over from the same
+                      # screen, proposed by the AI or by the neighbours - shown apart so nobody mistakes one for the other
+                      "hours_by_evidence": {k: round(float(v), 6) for k, v in tier_h.items()} if tier_h is not None
+                      and s != UNASSIGNED else None,
+                      "hours_observed": round(obs, 6) if s != UNASSIGNED else 0.0,
+                      "hours_inferred": round(float(d["sec"].sum() / 3600) - obs, 6) if s != UNASSIGNED else 0.0})
     acts = _group(ev[ev["step"].notna()], ["step_label", "activity"], total_sec)
     for a in acts:
         a["step"] = a.pop("step_label")
@@ -169,6 +192,8 @@ def build(folder: Path, process: str | None = None) -> dict:
     month_end_days = int(c["month_end_days"])
     dim = ev["ts"].dt.days_in_month
     month_end = ev["ts"].dt.day > (dim - month_end_days)
+    outside = ev["step"].isna() & ev["step_status"].eq("other_work")
+    general = ev["step"].isna() & ev["step_status"].eq("general")
     out = {
         "basis": {"time": basis, "events": "one row per event in scope (nc_events_clean)",
                   "step_runs": "consecutive events of one step by one actor within one episode",
@@ -180,6 +205,15 @@ def build(folder: Path, process: str | None = None) -> dict:
                     "switches": int(ev["switch"].sum()),
                     "unassigned_hours": round(float(ev.loc[ev["step"].isna(), "sec"].sum() / 3600), 6),
                     "unassigned_share": round(float(ev.loc[ev["step"].isna(), "sec"].sum() / total_sec), 6) if total_sec else 0.0,
+                    # of those: confirmed as outside the process (reviewed screen links with no step) ...
+                    "other_work_hours": round(float(ev.loc[outside, "sec"].sum() / 3600), 6),
+                    "other_work_share": round(float(ev.loc[outside, "sec"].sum() / total_sec), 6) if total_sec else 0.0,
+                    # ... general mailbox / spreadsheet time: containers with nothing on screen that names a step
+                    "general_hours": round(float(ev.loc[general, "sec"].sum() / 3600), 6),
+                    "general_share": round(float(ev.loc[general, "sec"].sum() / total_sec), 6) if total_sec else 0.0,
+                    # ... and still waiting for a step
+                    "not_linked_hours": round(float(ev.loc[ev["step"].isna() & ~outside & ~general, "sec"].sum() / 3600), 6),
+                    "not_linked_share": round(float(ev.loc[ev["step"].isna() & ~outside & ~general, "sec"].sum() / total_sec), 6) if total_sec else 0.0,
                     "generic_hours": round(float(ev.loc[ev["is_generic"].fillna(False).astype(bool), "sec"].sum() / 3600), 6)
                     if "is_generic" in ev.columns else None,
                     "month_end_share": round(float(ev.loc[month_end, "sec"].sum() / total_sec), 6) if total_sec else 0.0},

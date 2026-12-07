@@ -116,8 +116,9 @@ def test_normalise_applies_the_map(tmp_path):
                              "GROUP BY 1").fetchall())
     raw = dict(con.execute("SELECT Application_name, COUNT(*) FROM src GROUP BY 1").fetchall())
     assert counts["Workday"] == raw[hashes["Workday"]]
-    first, second = sorted((hashes["Coupa"], hashes["Outlook"]), key=lambda h: -raw[h])
-    assert counts["Unnamed app 1"] == raw[first] and counts["Unnamed app 2"] == raw[second]
+    # not in the map, but their own window titles name them ("Coupa | Receipts ...", "Inbox - ... - Outlook")
+    assert counts["Coupa"] == raw[hashes["Coupa"]] and counts["Outlook"] == raw[hashes["Outlook"]]
+    assert not any(str(k).startswith("Unnamed app") for k in counts)
     assert counts["ServiceNow"] == raw["ServiceNow"]               # readable values stay as they are
     assert not HEX32.search(text_values(tmp_path / "events.parquet"))
 
@@ -144,7 +145,7 @@ def test_titles_and_hashes_never_leave_the_mapping_screen(tmp_path):
         return json.dumps({"summary": [{"text": f"The analysis covers {{{{{ids[0]}}}}}.", "facts": [ids[0]]}],
                            "findings": [], "recommendations": []})
 
-    job = make_job(tmp_path)          # no map: masked apps become "Unnamed app N"
+    job = make_job(tmp_path)          # no map: masked apps are named from their window titles (only the name)
     client = FakeClient(reply)
     paths = generate_report(job["job_id"], client=client)
     folder = jobs.job_folder(job["job_id"])
@@ -156,7 +157,7 @@ def test_titles_and_hashes_never_leave_the_mapping_screen(tmp_path):
     for name, text in outputs.items():
         assert not HEX32.search(text), name
         assert not any(bit in text for bit in TITLE_BITS), name
-    assert "Unnamed app 1" in outputs["report.html"] and "Application mapping used" in outputs["report.html"]
+    assert "Workday" in outputs["report.html"] and "Application mapping used" in outputs["report.html"]
     from openpyxl import load_workbook
     assert "Applications" in load_workbook(paths["excel"]).sheetnames
 
@@ -210,5 +211,5 @@ def test_pipeline_with_app_map(tmp_path):
     assert "Applications: 6 (3 masked, 2 mapped)" in run.stdout
     events = next((data / "jobs").glob("*/events.parquet"))
     names = {r[0] for r in duckdb.connect().execute(f"SELECT DISTINCT application FROM '{events.as_posix()}'").fetchall()}
-    assert {"Coupa", "Outlook", "Unnamed app 1"} <= names
+    assert {"Coupa", "Outlook", "Workday"} <= names        # Workday: named from its window titles
     assert not (data / apps.MAP_FILE).exists()          # merged for this run only (no --save-app-map)

@@ -341,18 +341,25 @@ def user_names(job_id: str) -> list[str]:
 
 
 def parse_reply(text: str):
-    """The JSON object in the reply: the whole reply, or else the first {...} in it."""
+    """The JSON object in the reply: the whole reply, or else the LONGEST {...} in it. A model that writes a line
+    of prose (or a small example such as {"evidence_id": "E02"}) before its answer must not have that small
+    object taken for the answer."""
     try:
         return json.loads(text)
     except (TypeError, ValueError):
         pass
-    start = (text or "").find("{")
-    if start < 0:
-        return None
-    try:
-        return json.JSONDecoder().raw_decode(text[start:])[0]
-    except ValueError:
-        return None
+    text = text or ""
+    dec, best, best_len, pos, tries = json.JSONDecoder(), None, -1, text.find("{"), 0
+    while pos >= 0 and tries < 400:
+        tries += 1
+        try:
+            obj, end = dec.raw_decode(text[pos:])
+            if end > best_len:
+                best, best_len = obj, end
+            pos = text.find("{", pos + max(end, 1)) if end > 1 else text.find("{", pos + 1)
+        except ValueError:
+            pos = text.find("{", pos + 1)
+    return best
 
 
 # --------------------------------------------------------------------------- #

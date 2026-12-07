@@ -127,6 +127,16 @@ def fallback_groups(units: pd.DataFrame) -> list[dict]:
     return groups
 
 
+def _design_desc(process: str | None, step: str) -> dict:
+    """Level 4 descriptions of a step from the approved pack (the reviewed design), by activity name."""
+    pack = library.load_pack(process) if process else None
+    for st in (pack or {}).get("stages") or []:
+        for sp in st.get("steps") or []:
+            if sp.get("name") == step:
+                return {a.get("name"): a.get("description") or "" for a in sp.get("activities") or []}
+    return {}
+
+
 def _confirmed(process: str | None) -> dict:
     if not process:
         return {}
@@ -142,13 +152,24 @@ def build(folder: Path, process: str | None = None, gw=None) -> dict:
     ev = con.execute(f"SELECT eid, step, unit_id, app, screen_clean, action_clean, actor, active_s "
                      f"FROM read_parquet({sql_literal(path.as_posix())})").df()
     confirmed = _confirmed(process)
+    # Level 4 from the reviewed design (confirmed screen links that carry an activity): used first
+    links = library.load_screen_map(process) if process else {}
+    act_of = {k: (v.get("step"), v.get("activity")) for k, v in links.items() if v.get("activity")}
     apps = set(ev["app"].dropna().astype(str))
     rows, per_event, proposed, notes = [], [], {}, {}
     for step, sev in ev[ev["step"].notna()].groupby("step", sort=True):
         units = sev.groupby("unit_id").agg(app=("app", "first"), screen_clean=("screen_clean", "first"),
                                            action_clean=("action_clean", "first"), events=("eid", "size"))
         groups, source, status, reason = None, None, None, None
-        if confirmed.get(step):
+        # a screen's linked activity counts only for events of the step it was linked to: events of that screen
+        # that went to another step (by their own label or the work around them) are that step's "Other"
+        linked = {uid: (lambda sa: sa[1] if sa and sa[0] == step else None)(
+                  act_of.get(library.screen_key(u["app"], u["screen_clean"], u["action_clean"])))
+                  for uid, u in units.iterrows()} if act_of else {}
+        if any(linked.values()):
+            label_of = pd.Series({uid: a or OTHER for uid, a in linked.items()}, dtype=object)
+            groups, source, status = [], "library: design", "sme_confirmed"
+        elif confirmed.get(step):
             groups, source, status = confirmed[step], "library", "sme_confirmed"
         elif gw is not None and len(units) >= int(_cfg()["min_groups"]):
             top = units.sort_values(["events"], ascending=False).head(int(_cfg()["ai_units"]))
@@ -168,7 +189,8 @@ def build(folder: Path, process: str | None = None, gw=None) -> dict:
         if groups is None:
             groups, source, status = fallback_groups(units), "fallback: screens", "rule"
             notes[step] = f"screen-based groups ({reason})"
-        label_of = apply_groups(units, groups)
+        if source != "library: design":
+            label_of = apply_groups(units, groups)
         sev = sev.assign(activity=sev["unit_id"].map(label_of))
         # Level 5: the clicks inside a big activity
         sev["activity_l5"] = None
@@ -176,7 +198,7 @@ def build(folder: Path, process: str | None = None, gw=None) -> dict:
             if g["unit_id"].nunique() > int(_cfg()["level5_min_units"]):
                 top = g["action_clean"].value_counts().head(int(_cfg()["max_groups"]) - 1).index
                 sev.loc[g.index, "activity_l5"] = g["action_clean"].where(g["action_clean"].isin(top), OTHER)
-        desc = {g["label"]: g.get("description") or "" for g in groups}
+        desc = {g["label"]: g.get("description") or "" for g in groups} or _design_desc(process, step)
         for act, g in sev.groupby("activity"):
             rows.append({"step": step, "activity": act, "description": desc.get(act, ""), "events": int(len(g)),
                          "hours": float(g["active_s"].sum() / 3600) if g["active_s"].notna().any() else None,

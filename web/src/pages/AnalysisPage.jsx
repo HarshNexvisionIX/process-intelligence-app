@@ -54,13 +54,13 @@ export default function AnalysisPage({ job, onJob, onNav }) {
       <ScopeStrip o={o} basis={ov.basis} scope={ov.scope} />
       <div className="metrics-grid">
         <Metric label="Active hours" value={hours(o.hours)} icon={Clock3} foot={`Time basis: ${ov.basis?.time}`} />
-        <Metric label="Linked to a step" value={pct(1 - (o.unassigned_share ?? 1))} icon={Link2} foot={`${hours(o.unassigned_hours)} not linked yet`} tint={o.unassigned_share > 0.3 ? 'orange' : 'blue'} />
+        <Metric label="Linked to a step" value={pct(1 - (o.unassigned_share ?? 1))} icon={Link2} foot={[o.other_work_hours ? `${hours(o.other_work_hours)} confirmed other work` : null, o.general_hours ? `${hours(o.general_hours)} general mailbox / spreadsheet time (nothing on screen names a step)` : null, `${hours(o.not_linked_hours ?? o.unassigned_hours)} not linked yet`].filter(Boolean).join(' · ')} tint={(o.not_linked_share ?? o.unassigned_share) > 0.3 ? 'orange' : 'blue'} />
         <Metric label="People" value={fmt(o.actors)} icon={Users} foot={`${fmt(o.episodes)} working episodes`} tint="violet" />
         <Metric label="Step runs" value={fmt(o.step_runs)} icon={Activity} foot={`${fmt(o.switches)} application switches`} tint="orange" />
       </div>
-      {o.unassigned_share > 0.3 && <SummaryNote warn>{pct(o.unassigned_share)} of the hours are not linked to a step yet. Approve the AI task “Link screens to steps” and run again, or give steps to the largest units on <button className="text-button" onClick={() => onNav('nc_steps')}>Review steps</button>.</SummaryNote>}
+      {(o.not_linked_share ?? o.unassigned_share) > 0.3 && <SummaryNote warn>{pct(o.not_linked_share ?? o.unassigned_share)} of the hours are not linked to a step yet. Approve the AI task “Link screens to steps” and run again, or give steps to the largest units on <button className="text-button" onClick={() => onNav('nc_steps')}>Review steps</button>.</SummaryNote>}
       <div className="two-panels wide-left">
-        <Panel title="Hours by step" subtitle="Approved steps plus Unassigned; open the Process map for the order">
+        <Panel title="Hours by step" subtitle="Approved steps plus Unassigned (confirmed other work and work not linked yet); open the Process map for the order">
           <ChartWrap height={Math.max(220, 28 * (ov.steps || []).length)}><BarChart layout="vertical" data={ov.steps || []} margin={{ top: 5, right: 20, left: 10, bottom: 0 }}>
             <CartesianGrid horizontal={false} stroke="#e5ecf7" /><XAxis type="number" tick={{ fontSize: 11 }} /><YAxis type="category" dataKey="step" width={190} tick={{ fontSize: 11 }} />
             <Tooltip contentStyle={tooltipStyle} formatter={v => `${fmt(v, 2)} h`} /><Bar dataKey="hours" fill={colors.primary} radius={[0, 4, 4, 0]} /></BarChart></ChartWrap>

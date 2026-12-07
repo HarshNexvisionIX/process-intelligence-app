@@ -10,14 +10,26 @@
 """
 from __future__ import annotations
 
+SOFT = "(wording) "   # check problems that only concern wording (app/api/readout.py, stage_explain.py)
+
 import json
 from dataclasses import dataclass, field
 from typing import Callable
 
 from app.core.config import settings
-from app.nocase.payloads import guard
+from app.nocase.payloads import guard, scrub_messages
 
 MODES = ("off", "fake", "online")
+
+
+def _unwrap(data):
+    """{"report": {...}} or {"stage_explanation": {...}}: some models put the whole answer under one key of their own;
+    an answer is always several fields, so a single key holding an object is unwrapped (once)."""
+    if isinstance(data, dict) and len(data) == 1:
+        inner = next(iter(data.values()))
+        if isinstance(inner, dict) and len(inner) > 1:
+            return inner
+    return data
 
 
 @dataclass
@@ -27,6 +39,7 @@ class Answer:
     model: str | None = None
     reason: str | None = None               # why there is no answer
     notes: list[str] = field(default_factory=list)
+    text: str | None = None                 # the last answer as the AI wrote it, when it was not usable
 
     @property
     def ok(self) -> bool:
@@ -86,6 +99,7 @@ class Gateway:
         one AI-written value (an answer fed back on a retry, a proposed label) can never stop the whole analysis."""
         from app.core.narrative import parse_reply
         from app.nocase.payloads import PayloadError
+        messages = scrub_messages(messages)          # mask the few raw values first; the guard then checks
         try:
             guard(messages)
         except PayloadError as exc:
@@ -97,35 +111,46 @@ class Gateway:
         msgs = list(messages)
         provider = model = None
         notes: list[str] = []
+        usable = None      # a first answer whose only problems are wording ("(wording) ..."): kept if the retry fails
         for attempt in (1, 2):
             try:
                 text, provider, model = self._call(task, msgs, provider)
             except Exception as err:  # noqa: BLE001 - AI trouble falls back to rules
                 short = err.short() if hasattr(err, "short") else f"{type(err).__name__}"
+                if usable is not None:
+                    return Answer(data=usable[0], provider=usable[1], model=usable[2],
+                                  notes=notes + [f"the retry to improve the wording could not be sent ({short}); "
+                                                 "the first answer is used"])
                 return Answer(reason=f"AI not available: {short}", notes=notes, provider=provider, model=model)
-            data = parse_reply(text)
+            data = _unwrap(parse_reply(text))
             errors = ["the answer is not one JSON object"] if not isinstance(data, dict) else check(data)
-            if not errors:
+            soft = all(str(e).startswith(SOFT) for e in errors)
+            if not errors or (soft and usable is not None):    # the retry only has wording left: use it
                 return Answer(data=data, provider=provider, model=model, notes=notes)
+            if soft:
+                usable = (data, provider, model)
             notes.append(f"attempt {attempt}: " + "; ".join(errors[:5]))
             if attempt == 1 and retry is not None:      # the caller builds a smaller retry (large requests)
-                msgs = retry(str(text), errors)
+                msgs = scrub_messages(retry(str(text), errors))
                 try:
                     guard(msgs)
                 except PayloadError as exc:
                     self.blocked.append({"task": task, "why": str(exc)})
                     return Answer(reason=f"retry not sent: {exc}", notes=notes, provider=provider, model=model)
             elif attempt == 1:
-                msgs = msgs + [{"role": "assistant", "content": str(text)[:4000]},
+                msgs = msgs + scrub_messages([{"role": "assistant", "content": str(text)[:4000]},
                                {"role": "user", "content": "Your answer broke these rules:\n- " + "\n- ".join(errors[:20])
-                                + "\nReturn the corrected JSON object only."}]
+                                + "\nReturn the corrected JSON object only."}])
                 try:
                     guard(msgs[-2:])           # the AI's own answer goes back too: it is checked like any payload
                 except PayloadError as exc:
                     self.blocked.append({"task": task, "why": str(exc)})
                     return Answer(reason=f"retry not sent: {exc}", notes=notes, provider=provider, model=model)
+        if usable is not None:      # the retry made it worse: the first answer only had wording problems
+            return Answer(data=usable[0], provider=usable[1], model=usable[2],
+                          notes=notes + ["the retry did not pass the checks; the first answer is used"])
         return Answer(reason="the AI answer was invalid after one retry: " + notes[-1], notes=notes,
-                      provider=provider, model=model)
+                      provider=provider, model=model, text=str(text)[:30000])
 
     def _call(self, task: str, messages: list[dict], prefer: str | None) -> tuple[str, str, str]:
         self.calls.append({"task": task, "messages": messages})
@@ -139,16 +164,24 @@ class Gateway:
             last = None
             for name in ([prefer] if prefer in names else []) + [n for n in names if n != prefer]:
                 try:
-                    r = ai_client.complete(task, messages, only=name)
+                    r = ai_client.complete(task, messages, only=name, max_output_tokens=_out(task))
                     return r.text, r.provider, r.model
                 except ai_client.AIUnavailable as err:
                     last = err
             raise last or ai_client.AIUnavailable(["AI not available (client data: private providers only)"])
-        r = ai_client.complete(task, messages, prefer=prefer)
+        r = ai_client.complete(task, messages, prefer=prefer, max_output_tokens=_out(task))
         return r.text, r.provider, r.model
 
     def payload_text(self) -> str:
         return json.dumps(self.calls, ensure_ascii=False)
+
+
+def _out(task: str) -> int | None:
+    """The answer budget of a task: ai.task_max_output_tokens[task], else ai.max_output_tokens. A long answer (the
+    readout's ten sections) from a reasoning model, which spends part of the budget thinking, is cut off at 2,000."""
+    from app.core.config import settings
+    v = (settings()["ai"].get("task_max_output_tokens") or {}).get(task)
+    return int(v) if v else None
 
 
 def gateway(dataset_class: str | None, mode: str | None = None, fake=None) -> Gateway:

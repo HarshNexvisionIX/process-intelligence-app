@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react'
-import { Activity, ArrowDownToLine, CalendarDays, Clock3, Grid2X2, LayoutDashboard, RefreshCcw, ClipboardCopy, ShieldCheck, Users } from 'lucide-react'
+import { Activity, ArrowDownToLine, CalendarDays, Clock3, Filter, Grid2X2, LayoutDashboard, RefreshCcw, ClipboardCopy, ShieldCheck, Users, EyeOff } from 'lucide-react'
 import { Area, AreaChart, Bar, BarChart, CartesianGrid, Line, LineChart, Tooltip, XAxis, YAxis } from 'recharts'
 import { api, downloadCsv, fileUrl } from '../api.js'
 import { ChartWrap, DataTable, HorizontalBars, Loading, Metric, Panel, StatusBanner, SummaryNote, Tabs, Tag, WorkspaceHeader, colors, fmt, shortDate, tooltipStyle } from '../ui.jsx'
@@ -102,20 +102,70 @@ function Quality({ q }) {
   </>
 }
 
+/** Which events every tab shows: all, process work only, or non-process work only (one rule for the whole app:
+ *  events linked to an approved step are process work). Shown only when the analysis has decided it. */
+export function ScopeFilter({ scope, info, onChange, options }) {
+  if (!info) return null
+  if (!info.available) return <SummaryNote>Process / non-process filter: {info.reason}</SummaryNote>
+  const opts = options || [['all', 'All events'], ['process', 'Process work only'], ['non_process', 'Non-process only']]
+  return <div className="scope-filter"><Filter size={15} /><span>Show</span>
+    <div className="pill-tabs small">{opts.map(([v, l]) => <button key={v} className={scope === v ? 'active' : ''} onClick={() => onChange(v)}>{l}</button>)}</div>
+    <span className="input-help">Process work = {info.basis}: {fmt(info.hours_process, 1)} of {fmt(info.hours_all, 1)} h, {fmt(info.events_process)} of {fmt(info.events_all)} events.</span></div>
+}
+
+const REASON_COLORS = ['#b42318', '#f79009', '#98a2b3', '#155eef']
+function NonProcess({ n, job }) {
+  if (!n) return <SummaryNote>{'The split is not available yet: run the analysis (no case ID) or approve the steps / confirm the intended flow (case ID).'}</SummaryNote>
+  const reasons = [...new Set(n.daily.map(x => x.reason))]
+  const byDate = new Map()
+  for (const x of n.daily) { const c = byDate.get(x.date) || { date: x.date }; c[x.reason] = (c[x.reason] || 0) + x.hours; byDate.set(x.date, c) }
+  return <>
+    <div className="metrics-grid">
+      <Metric label="Non-process hours" value={`${fmt(n.hours, 1)} h`} icon={EyeOff} tint="orange" foot={`${fmt(100 * n.share_hours, 1)}% of ${fmt(n.hours_all, 1)} h`} />
+      <Metric label="Non-process events" value={fmt(n.events)} icon={Activity} foot={`of ${fmt(n.events_all)} events`} />
+      <Metric label="Applications" value={fmt(n.by_app.length)} icon={Grid2X2} tint="violet" foot="with non-process time" />
+      <Metric label="People" value={fmt(n.by_person.length)} icon={Users} tint="blue" foot="with non-process time" />
+    </div>
+    <div className="two-panels wide-left">
+      <Panel title="Why it is not process work" subtitle="As decided by the analysis; change it on Review steps (accept rules, give steps to unlinked work)">
+        <DataTable rows={n.by_reason} columns={[{ key: 'reason', label: 'Reason' }, { key: 'events', label: 'Events' }, { key: 'hours', label: 'Hours', digits: 1 }, { key: 'share', label: 'Share of non-process hours', render: (v, r) => `${fmt(100 * (r.hours || 0) / (n.hours || 1), 1)}%` }]} />
+      </Panel>
+      <Panel title="Non-process hours by application"><HorizontalBars rows={n.by_app} nameKey="application" valueKey="hours" suffix=" h" max={8} format={v => fmt(v, 1)} /></Panel>
+    </div>
+    <Panel title="Non-process hours per day" subtitle="By reason">
+      <ChartWrap height={260}><BarChart data={[...byDate.values()]} margin={{ top: 10, right: 12, left: -20, bottom: 0 }}><CartesianGrid vertical={false} stroke="#e5ecf7" /><XAxis dataKey="date" tickFormatter={shortDate} tick={{ fontSize: 11 }} minTickGap={22} /><YAxis tick={{ fontSize: 11 }} /><Tooltip contentStyle={tooltipStyle} formatter={v => `${fmt(v, 2)} h`} />
+        {reasons.map((r, i) => <Bar key={r} dataKey={r} stackId="r" fill={REASON_COLORS[i % REASON_COLORS.length]} />)}</BarChart></ChartWrap>
+      <div className="legend-inline">{reasons.map((r, i) => <span key={r}><i style={{ background: REASON_COLORS[i % REASON_COLORS.length] }} />{r}</span>)}</div>
+    </Panel>
+    <Panel title="Non-process work, largest first" subtitle={job.mode === 'nocase' ? 'Application + screen (the 300 largest). Work that IS part of the process: give it a step on Review steps → Unlinked work, then run again.' : 'Activities outside the process. Link them to a documented step or put them in the intended flow on Review steps.'}
+      action={<button className="text-button" onClick={() => downloadCsv('non_process_work.csv', n.by_screen)}><ArrowDownToLine size={14} /> CSV</button>}>
+      <DataTable rows={n.by_screen} max={100} columns={[{ key: 'application', label: 'Application' }, { key: 'screen', label: job.mode === 'nocase' ? 'Screen' : 'Activity' }, { key: 'reason', label: 'Reason' }, { key: 'participants', label: 'People' }, { key: 'events', label: 'Events' }, { key: 'hours', label: 'Hours', digits: 2 }]} />
+    </Panel>
+    <div className="two-panels">
+      <Panel title="Applications" action={<button className="text-button" onClick={() => downloadCsv('non_process_applications.csv', n.by_app)}>Export CSV</button>}>
+        <DataTable rows={n.by_app} max={30} columns={[{ key: 'application', label: 'Application' }, { key: 'participants', label: 'People' }, { key: 'events', label: 'Events' }, { key: 'hours', label: 'Hours', digits: 2 }]} /></Panel>
+      <Panel title="People" subtitle="P01, P02… (the same labels as on the other tabs)"><HorizontalBars rows={[...n.by_person].sort((a, b) => b.hours - a.hours)} nameKey="participant" valueKey="hours" suffix=" h" max={12} format={v => fmt(v, 1)} /></Panel>
+    </div>
+  </>
+}
+
 export default function InsightsPage({ job }) {
   const [r, setR] = useState(null)
   const [tab, setTab] = useState('overview')
   const [error, setError] = useState('')
   const [days, setDays] = useState(5)
-  useEffect(() => { api.insights(job.job_id, days).then(setR).catch(e => setError(e.message)) }, [job.job_id, days])
+  const [scope, setScope] = useState(() => { try { return localStorage.getItem('pm_insights_scope') || 'all' } catch { return 'all' } })
+  const pick = v => { setScope(v); try { localStorage.setItem('pm_insights_scope', v) } catch { /* ignore */ } }
+  useEffect(() => { setError(''); api.insights(job.job_id, days, scope).then(setR).catch(e => setError(e.message)) }, [job.job_id, days, scope])
   return <>
     <WorkspaceHeader kicker="DETERMINISTIC ANALYTICS · NO AI" title="Data Insights"
-      actions={r?.available && <a className="btn outline" href={fileUrl(job.job_id, `insights.html?min_active_days=${days}`)}><ArrowDownToLine size={15} /> Insights HTML</a>}>People, applications, time of day, switching and copy / paste, computed from every converted event.</WorkspaceHeader>
+      actions={r?.available && <a className="btn outline" href={fileUrl(job.job_id, `insights.html?min_active_days=${days}&scope=${r?.scope?.value || 'all'}`)}><ArrowDownToLine size={15} /> Insights HTML</a>}>People, applications, time of day, switching and copy / paste, computed from every converted event.</WorkspaceHeader>
     {error && <StatusBanner>{error}</StatusBanner>}
     {!r ? !error && <Loading /> : !r.available ? <SummaryNote>{r.reason}</SummaryNote> : <>
-      <Tabs tabs={[['overview', LayoutDashboard, 'Overview'], ['people', Users, 'People'], ['apps', Grid2X2, 'Applications'], ['inter', Activity, 'Interactions'], ['quality', ShieldCheck, 'Data quality']]} value={tab} onChange={setTab} />
+      {tab !== 'nonprocess' && <ScopeFilter scope={r.scope?.value || 'all'} info={r.scope} onChange={pick} />}
+      <Tabs tabs={[['overview', LayoutDashboard, 'Overview'], ['people', Users, 'People'], ['apps', Grid2X2, 'Applications'], ['inter', Activity, 'Interactions'], ['nonprocess', EyeOff, `Non-process hours${r.non_process ? ` (${fmt(r.non_process.hours, 0)} h)` : ''}`], ['quality', ShieldCheck, 'Data quality']]} value={tab} onChange={setTab} />
       {tab === 'people' && <label className="days-control">Regular = active on at least <input type="number" min="1" max="365" value={days} onChange={e => setDays(Math.max(1, Number(e.target.value) || 1))} /> days</label>}
-      {tab === 'overview' && <Overview r={r} />}{tab === 'people' && <Participants r={r} />}{tab === 'apps' && <Applications r={r} />}{tab === 'inter' && <Interactions r={r} />}{tab === 'quality' && <Quality q={r.quality} />}
+      {tab === 'overview' && <Overview r={r} />}{tab === 'people' && <Participants r={r} />}{tab === 'apps' && <Applications r={r} />}{tab === 'inter' && <Interactions r={r} />}{tab === 'nonprocess' && <NonProcess n={r.non_process} job={job} />}{tab === 'quality' && <Quality q={r.quality} />}
       <SummaryNote warn>{r.notes.join(' ')}</SummaryNote>
     </>}
   </>

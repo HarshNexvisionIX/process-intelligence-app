@@ -62,6 +62,9 @@ def node_lines(n: dict) -> tuple[list[str], str, str]:
         metric.append("not seen in the data")
     elif n.get("hours") not in (None, ""):
         metric.append(_fmt_h(n["hours"]) + (f" · {100 * float(n['share']):.0f}%" if n.get("share") not in (None, "") else ""))
+        inf = float(n.get("hours_inferred") or 0)
+        if inf > 0.05 * float(n["hours"] or 0) and inf > 0.05:
+            metric.append(f"{_fmt_h(inf)} inferred")
     elif n.get("events") not in (None, ""):
         metric.append(f"{int(n['events']):,} events")
     if n.get("cases") not in (None, "") and n.get("events") not in (None, ""):
@@ -76,9 +79,16 @@ def layout(nodes: list[dict], edges: list[dict], direction: str = "LR") -> dict:
     a block; TB: stage blocks top to bottom, steps going right inside a block. The size covers every curve."""
     tb = str(direction).upper() == "TB"
     groups: dict[str, list[dict]] = {}
-    has_groups = any(n.get("group") for n in nodes)
+    has_groups = any(n.get("group") for n in nodes if not n.get("boundary"))
+    starts = [n for n in nodes if n.get("boundary") and str(n.get("id", "")).startswith("\u25b6")]
+    ends = [n for n in nodes if n.get("boundary") and n not in starts]
+    if starts:                                     # Start first, End last, each in an unframed block of its own
+        groups["\x00start"] = starts
     for n in nodes:
-        groups.setdefault(str(n.get("group") or "") if has_groups else "", []).append(n)
+        if not n.get("boundary"):
+            groups.setdefault(str(n.get("group") or "") if has_groups else "", []).append(n)
+    if ends:
+        groups["\x00end"] = ends
     # pass 1: block sizes without the title, then the titles wrapped to their block (up to 3 lines)
     dims = []
     for label, members in groups.items():
@@ -86,9 +96,10 @@ def layout(nodes: list[dict], edges: list[dict], direction: str = "LR") -> dict:
         across, down = (lanes, depth) if not tb else (depth, lanes)
         bw = across * W + (across - 1) * GX + 2 * PAD
         bh = down * H + (down - 1) * GY + 2 * PAD
-        title = _wrap(label or "(no stage)", max(12, int((bw - 2 * PAD) / 7.4)), 3) if has_groups else []
+        framed = has_groups and not label.startswith("\x00")
+        title = _wrap(label or "(no stage)", max(12, int((bw - 2 * PAD) / 7.4)), 3) if framed else []
         dims.append((label, members, bw, bh, title))
-    head = (14 + 15 * max(len(d[4]) for d in dims)) if has_groups and dims else 0
+    head = (14 + 15 * max(len(d[4]) for d in dims)) if has_groups and any(d[4] for d in dims) else 0
     # pass 2: positions
     boxes, blocks = {}, []
     cursor = 0.0
@@ -99,7 +110,8 @@ def layout(nodes: list[dict], edges: list[dict], direction: str = "LR") -> dict:
             c, r = divmod(k, PER_COL) if not tb else divmod(k, PER_COL)[::-1]
             boxes[n["id"]] = (bx + PAD + c * (W + GX), by + head + PAD + r * (H + GY))
         cursor += (bw if not tb else bh) + BLOCK_GAP
-        blocks.append({"label": label, "x": bx, "y": by, "w": bw, "h": bh, "framed": has_groups, "title": title})
+        blocks.append({"label": label, "x": bx, "y": by, "w": bw, "h": bh,
+                       "framed": has_groups and not label.startswith("\x00"), "title": title})
     order_edges = [e for e in edges if e.get("kind") == "order"]
     observed = sorted([e for e in edges if e.get("kind") != "order"], key=lambda e: -float(e.get("count") or 0))
     drawn = order_edges + observed[:MAX_DRAWN_EDGES]
@@ -109,7 +121,8 @@ def layout(nodes: list[dict], edges: list[dict], direction: str = "LR") -> dict:
         a, b = boxes.get(e.get("source")), boxes.get(e.get("target"))
         if not a or not b or e.get("source") == e.get("target"):
             continue
-        paths.append({**e, "points": _route(a, b), "width": 1.4 if e.get("kind") == "order" or not top
+        paths.append({**e, "points": _route(a, b), "width": 1.4 if e.get("kind") == "order" or e.get("weak")
+                      or e.get("boundary") or not top
                       else 1.2 + 3.0 * float(e.get("count") or 0) / top})
     xs = [b["x"] + b["w"] for b in blocks] + [x for p in paths for x, _ in p["points"]] + [W]
     ys = [b["y"] + b["h"] for b in blocks] + [y for p in paths for _, y in p["points"]] + [H]
@@ -161,7 +174,8 @@ def svg(lay: dict) -> str:
         order = p.get("kind") == "order"
         out.append(f'<path d="M{sx:.1f},{sy:.1f} C{c1x:.1f},{c1y:.1f} {c2x:.1f},{c2y:.1f} {tx:.1f},{ty:.1f}" fill="none" '
                    f'stroke="{GREY if order else BLUE}" stroke-width="{p["width"]:.2f}"'
-                   + (' stroke-dasharray="5 4"' if order else ' stroke-opacity="0.75"')
+                   + (' stroke-dasharray="5 4"' if order else ' stroke-dasharray="2 4" stroke-opacity="0.75"'
+                      if p.get("weak") or p.get("boundary") else ' stroke-opacity="0.75"')
                    + f' marker-end="url(#{"a-order" if order else "a-obs"})"/>')
     for nid, (x, y) in lay["boxes"].items():
         n = lay["nodes"][nid]
@@ -237,7 +251,7 @@ class MapFlowable(Flowable):
             c.setStrokeColor(col)
             c.setFillColor(col)
             c.setLineWidth(max(0.4, p["width"] * s))
-            c.setDash([4 * s, 3 * s] if order else [])
+            c.setDash([4 * s, 3 * s] if order else [2 * s, 3 * s] if p.get("weak") or p.get("boundary") else [])
             pts = [(X(x), Y(y)) for x, y in p["points"]]
             path = c.beginPath()
             path.moveTo(*pts[0])
@@ -384,16 +398,24 @@ def map_elements(title: str, kicker: str, subtitle: str, nodes: list[dict], edge
           Paragraph(html.escape(subtitle) + f" · exported {stamp} UTC", st["small"]), Spacer(1, 4),
           MapFlowable(lay, max_height=150 * mm)]
     legend = ["Grey dashed arrows: the business order (documented). Blue arrows: transitions observed in the data, "
-              "thicker when more frequent. Dashed boxes: steps of the process not seen in the data."]
+              "thicker when more frequent; dotted blue: the most frequent transition of a step that has no stronger "
+              "one (so no step is left unconnected). Start / End: where work sessions or cases begin and finish. "
+              "Dashed boxes: steps of the process not seen in the data. Inferred hours: linked from the same screen, "
+              "the AI or neighbouring work, not from the data's own label."]
     if lay["hidden_edges"]:
         legend.append(f"{lay['hidden_edges']} less frequent transition(s) are not drawn; all are in the table below.")
     el += [Paragraph(html.escape(x), st["small"]) for x in legend + list(notes or [])]
     el += [PageBreak(), Paragraph("Steps", st["h2"])]
+    nodes = [n for n in nodes if not n.get("boundary")]
     has_hours = any(n.get("hours") not in (None, "") for n in nodes)
+    split = any(float(n.get("hours_inferred") or 0) > 0 for n in nodes)
     head = ["#", "Stage", "Step"] + (["Hours", "Share"] if has_hours else ["Events", "Cases"]) + ["People", "Applications"]
+    if split:
+        head[3] = "Hours (inferred)"
     rows = [head]
     for i, n in enumerate(nodes, 1):
-        metric = ([_fmt_h(n.get("hours")), "" if n.get("share") in (None, "") else f"{100 * float(n['share']):.1f}%"]
+        hv = _fmt_h(n.get("hours")) + (f" ({_fmt_h(n.get('hours_inferred'))})" if split and n.get("hours_inferred") else "")
+        metric = ([hv, "" if n.get("share") in (None, "") else f"{100 * float(n['share']):.1f}%"]
                   if has_hours else [f"{int(n['events']):,}" if n.get("events") not in (None, "") else "",
                                      f"{int(n['cases']):,}" if n.get("cases") not in (None, "") else ""])
         rows.append([i, Paragraph(html.escape(str(n.get("group") or "")), st["small"]),
@@ -408,7 +430,8 @@ def map_elements(title: str, kicker: str, subtitle: str, nodes: list[dict], edge
         for e in sorted(edges, key=lambda e: (e.get("kind") != "order", -float(e.get("count") or 0))):
             rows.append([Paragraph(html.escape(str(e.get("source"))), st["small"]),
                          Paragraph(html.escape(str(e.get("target"))), st["small"]),
-                         "business order" if e.get("kind") == "order" else "observed",
+                         "business order" if e.get("kind") == "order" else "start / end" if e.get("boundary")
+                         else "observed (weak)" if e.get("weak") else "observed",
                          "" if e.get("count") in (None, "") else f"{int(e['count']):,}",
                          e.get("episodes") if e.get("episodes") is not None else (e.get("cases") or "")])
         el.append(_table(rows, widths=[w * mm for w in (88, 88, 32, 26, 25)]))

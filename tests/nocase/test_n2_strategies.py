@@ -152,7 +152,9 @@ def test_library_rules_fill_unlabelled_units_and_skip_proposed_and_unsafe(tmp_pa
     sap = ev[ev["app"] == "SAP"]
     assert sap["step_status"].eq("rule").all()
     assert set(sap["step"]) == {"Invoice Check", "Credit Note"}
-    assert (ev[ev["app"] == "Outlook"]["step_status"] == "unassigned").all()    # R3 is only proposed
+    # R3 is only proposed: still waiting for a step, or general mailbox time when the window names no work
+    assert ev[ev["app"] == "Outlook"]["step_status"].isin(["unassigned", "general"]).all()
+    assert ev[ev["app"] == "Outlook"]["step"].isna().all()
     q = json.loads((folder / "nc_assign_quality.json").read_text(encoding="utf-8"))
     skipped = {r["rule_id"]: r["reason"] for r in q["rules_skipped"]}
     assert "nested quantifier" in skipped["R4"] and "proposed" in skipped["R3"]

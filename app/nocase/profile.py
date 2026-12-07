@@ -102,14 +102,16 @@ def case_verdict(con, ev: str, counters: list[dict]) -> dict | None:
     elif single > cfg["max_single_event_share"] and verdict == "usable":
         verdict = "weak"
         reasons.append(f"{100 * single:.0f}% of cases have one event")
+    partial = False
     if fill < float(cfg["min_fill"]) and verdict == "usable":
         verdict = "weak"
+        partial = True                 # good cases, just on part of the work: usable for the flow between steps
         reasons.append(f"only {100 * fill:.0f}% of events have a case ID")
     if verdict == "usable":
         reasons.append(f"a median of {med_events:g} events per case over {med_span_h:.1f} h")
     return {"cases": int(n_cases), "median_events": float(med_events), "median_span_hours": round(float(med_span_h), 4),
             "single_event_share": round(float(single), 4), "fill": round(float(fill), 4), "verdict": verdict,
-            "reasons": reasons}
+            "partial": partial, "reasons": reasons}
 
 
 def build(folder: Path) -> dict:

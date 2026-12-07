@@ -112,14 +112,19 @@ def test_a_user_column_named_case_id_is_rejected(tmp_path):
 
 
 # --------------------------------------------------------------------------- 5
-def test_borderline_coverage_asks_to_confirm_and_unattended_is_no_case(tmp_path, capsys):
-    path = hr_case_file(tmp_path, process_cover=0.62, name="borderline.csv")
-    d = _detect(path, tmp_path)
-    assert d["decision"] == "confirm" and d["column"] == "case_id"
-    assert unattended(d) == "no_case"
+def test_the_case_rule_under_half_is_no_case_from_half_is_case(tmp_path, capsys):
+    """intake.min_case_coverage (50%): case IDs in under half of the process rows -> no-case, otherwise case."""
+    assert float(settings()["intake"]["min_case_coverage"]) == 0.5
+    under = _detect(hr_case_file(tmp_path, process_cover=0.42, name="under.csv"), tmp_path)
+    assert under["decision"] == "no_case" and unattended(under) == "no_case", under["message"]
+    cand = {c["column"]: c for c in under["candidates"]}
+    assert cand["case_id"]["coverage"] < 0.5 and not cand["case_id"]["passed"]
+    over = hr_case_file(tmp_path, process_cover=0.6, name="over.csv")
+    d = _detect(over, tmp_path)
+    assert d["decision"] == "case" and d["column"] == "case_id" and unattended(d) == "case", d["message"]
     from scripts.detect_mode import main
-    assert main(["--input", str(path)]) == 0
-    assert "unattended run: no_case" in capsys.readouterr().out
+    assert main(["--input", str(over)]) == 0
+    assert "unattended run: case" in capsys.readouterr().out
 
 
 # --------------------------------------------------------------------------- 6

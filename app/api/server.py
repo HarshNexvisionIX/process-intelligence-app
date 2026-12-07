@@ -21,7 +21,9 @@ import yaml
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+
+from app.api import readout_export as rx
 
 from app.api import ai_packages as aip
 from app.api import insights as insights_mod
@@ -312,6 +314,22 @@ def get_profile(job_id: str):
         raise HTTPException(400, str(err))
 
 
+@app.get("/api/jobs/{job_id}/values")
+def column_values(job_id: str, column: str, limit: int = 300):
+    """The values of one column with their row counts (most rows first), for the row filter on Import data."""
+    job = _job(job_id)
+    con = _con(job)
+    if column not in {r[0] for r in con.execute("DESCRIBE src").fetchall()}:
+        raise HTTPException(400, "Unknown column.")
+    from app.core.db import quote_ident
+    q = quote_ident(column)
+    rows, distinct = con.execute(f"SELECT COUNT(*), COUNT(DISTINCT NULLIF(TRIM(CAST({q} AS VARCHAR)), '')) FROM src").fetchone()
+    vals = con.execute(f"""SELECT COALESCE(NULLIF(TRIM(CAST({q} AS VARCHAR)), ''), '') AS v, COUNT(*) AS n FROM src
+                           GROUP BY 1 ORDER BY n DESC, v LIMIT {max(1, min(int(limit), 2000))}""").fetchall()
+    return {"column": column, "rows": int(rows), "distinct": int(distinct),
+            "values": [{"value": v, "rows": int(n)} for v, n in vals], "truncated": int(distinct) + 1 > len(vals)}
+
+
 # ----------------------------------------------------------------------------- application names (masked values)
 @app.get("/api/jobs/{job_id}/apps")
 def job_apps(job_id: str, column: str, title: str | None = None, user: str | None = None):
@@ -404,6 +422,10 @@ class CaseConvert(BaseModel):
     drop_missing_activity: bool = False
     merge_repeats: bool = False
     exclude_columns: list[str] = []
+    keep_rows_where: dict[str, list] = {}
+    drop_rows_where: dict[str, list] = {}
+    # the rows that should carry a case ID (the process rows the file marks): {"column", "values"}
+    case_rows: dict | None = None
 
 
 @app.post("/api/jobs/{job_id}/convert/case")
@@ -425,7 +447,11 @@ def convert_case(job_id: str, body: CaseConvert):
     mapping.update(timezone=body.timezone, merge_repeats=body.merge_repeats, exclude_columns=body.exclude_columns,
                    scope={"drop_missing_case": body.drop_missing_case,
                           "drop_missing_activity": body.drop_missing_activity,
-                          "filter_column": None, "filter_values": []})
+                          "filter_column": None, "filter_values": [],
+                          "keep_rows_where": {k: v for k, v in body.keep_rows_where.items() if k in names and v},
+                          "drop_rows_where": {k: v for k, v in body.drop_rows_where.items() if k in names and v}})
+    if body.case_rows and body.case_rows.get("column") in names and body.case_rows.get("values"):
+        mapping["case_rows"] = {"column": body.case_rows["column"], "values": list(body.case_rows["values"])}
     missing = [r for r in ("case_id", "activity", "timestamp") if not mapping.get(r)]
     if missing:
         raise HTTPException(400, "Map these columns first: " + ", ".join(missing) + ".")
@@ -527,7 +553,24 @@ def get_context(job_id: str):
                                   "dated": s.get("recorded_on") or s["added_at"][:10],
                                   "status": "in use" if s["status"] == "active" else "excluded",
                                   "stale": s["stale"]} for s in sources],
-                   "mode": mode_of(job), "pack": _pack_state(proc) if proc else None})
+                   "mode": mode_of(job), "pack": _pack_state(proc) if proc else None,
+                   "data_levels": _data_levels_of(job)})
+
+
+def _data_levels_of(job: dict) -> dict | None:
+    """No case ID: the export's own Level 2 / Level 3 labels (they are the stages and steps when present), and the
+    labels that the approved steps do not cover."""
+    if mode_of(job) != "nocase":
+        return None
+    from app.nocase.data_levels import data_levels, mismatch
+    try:
+        levels = data_levels(_folder(job["job_id"]), job.get("process"))
+    except Exception:  # noqa: BLE001 - a hint only
+        return None
+    if not levels["steps"]:
+        return None
+    levels["not_approved"] = mismatch(approved_steps(job.get("process")), levels)
+    return levels
 
 
 @app.post("/api/jobs/{job_id}/documents")
@@ -807,6 +850,7 @@ def approve_pack(key: str, body: Reviewer):
     proposed["name"] = current.get("name") or proposed.get("name") or key
     proposed["provenance"] = {"source": "SME review", "status": "sme_confirmed", "confirmed": True,
                               "by": body.by.strip()}
+    proposed.pop("found_in_data", None)      # set again by the discovery's apply when the steps come from there
     lib._snapshot(folder, body.by.strip(), "Before approving proposed process pack")
     lib._atomic(folder / "pack.yaml", yaml.safe_dump(proposed, sort_keys=False, allow_unicode=True))
     lib._log(folder, {"who": body.by.strip(), "when": _now(), "item": "process-pack", "action": "approved",
@@ -820,9 +864,15 @@ def _lock(folder: Path) -> Path:
     return folder / ".nc_run.lock"
 
 
+_SERVER_STARTED = time.time()
+
+
 def _run_state(job_id: str) -> dict:
     st = dict(_RUNS.get(job_id) or {})
     lock = _lock(_folder(job_id))
+    # a lock left by a run of an earlier server (closed while running) is stale: that run cannot finish any more
+    if not st.get("running") and lock.exists() and lock.stat().st_mtime < _SERVER_STARTED:
+        lock.unlink(missing_ok=True)
     if not st.get("running") and lock.exists() and time.time() - lock.stat().st_mtime < 3600:
         st.update(running=True, started=lock.read_text(encoding="utf-8").strip(), elsewhere=True)
     return st
@@ -841,7 +891,14 @@ def _stage_rows(stages: dict) -> list[dict]:
 
 
 def _run_thread(job_id: str, use_ai: bool):
-    from app.nocase.stages import run_all, run_n4
+    """The no-case run in the background, as the one heavy computation of the moment (see _job_lock)."""
+    _RUNS[job_id]["message"] = "Waiting for another computation to finish…"
+    with _HEAVY:
+        _run_thread_inner(job_id, use_ai)
+
+
+def _run_thread_inner(job_id: str, use_ai: bool):
+    from app.nocase.stages import run_all
     folder = _folder(job_id)
     state = _RUNS[job_id]
     try:
@@ -852,8 +909,7 @@ def _run_thread(job_id: str, use_ai: bool):
         else:
             gw = aip.PreviewGateway(_gw_class(job))
         state["message"] = "Running the analysis engine…"
-        stages = run_all(folder, process=job.get("process"), ai=gw)
-        run_n4(folder, job.get("process"))
+        stages = run_all(folder, process=job.get("process"), ai=gw)        # includes measures, flow, inside_step
         if not use_ai:
             aip.save_packages(folder, gw.packages, "analysis")
         (folder / "nc_last_run.json").write_text(json.dumps(_clean({
@@ -958,10 +1014,10 @@ def _units_table(folder: Path, top: int = 300) -> list[dict]:
 
 
 @app.get("/api/jobs/{job_id}/insights")
-def insights(job_id: str, min_active_days: int = 5):
+def insights(job_id: str, min_active_days: int = 5, scope: str = "all"):
     job = _job(job_id)
     try:
-        out = insights_mod.build(_folder(job_id), mode_of(job), min_active_days)
+        out = insights_mod.build(_folder(job_id), mode_of(job), min_active_days, scope, job)
         out["quality"] = _data_quality(job, _folder(job_id))
         return _clean(out)
     except Exception as exc:  # noqa: BLE001
@@ -993,7 +1049,11 @@ def process_map(job_id: str, level: str = "step", step: str | None = None):
     steps = {s["step"]: s for s in m.get("steps", [])}
     total = sum(float(s.get("hours") or 0) for s in m.get("steps", [])) or 1.0
     unassigned = steps.get("Unassigned", {})
+    ov = m.get("overall") or {}
     meta = {"unassigned_hours": unassigned.get("hours"), "unassigned_share": unassigned.get("share_of_hours"),
+            "other_work_hours": ov.get("other_work_hours"), "not_linked_hours": ov.get("not_linked_hours"),
+            "general_hours": ov.get("general_hours"),
+            "not_linked_share": ov.get("not_linked_share"),
             "order_source": flow.get("order_source"), "multi_step_episodes": flow.get("multi_step_episodes"),
             "min_episodes": flow.get("min_episodes"), "min_actors": flow.get("min_actors"),
             "levels": [{"value": "stage", "label": "Level 2 · Stages"}, {"value": "step", "label": "Level 3 · Steps"},
@@ -1025,7 +1085,7 @@ def process_map(job_id: str, level: str = "step", step: str | None = None):
                           "actors": st.get("actors"),
                           "apps": [{"app": k, "hours": v} for k, v in sorted(st_apps.items(), key=lambda x: -x[1])]})
         agg: dict[tuple, dict] = {}
-        for e in flow.get("spine", []) + [x for x in flow.get("edges", []) if x.get("kept")]:
+        for e in flow.get("spine", []) + (_case_edges(flow) or [x for x in flow.get("edges", []) if x.get("kept")]):
             a, b = stage_of.get(e["src"]), stage_of.get(e["dst"])
             if not a or not b or a == b:
                 continue
@@ -1034,10 +1094,15 @@ def process_map(job_id: str, level: str = "step", step: str | None = None):
             agg.setdefault(k, {"source": a, "target": b, "kind": kind, "count": 0})
             agg[k]["count"] += int(e.get("count") or 0)
         edges = list(agg.values())
-        return _clean({"level": "stage", "nodes": nodes, "edges": edges, "missing": [], **meta})
+        st_order = [stage_of.get(e["src"]) for e in flow.get("spine", [])] + \
+            [stage_of.get(e["dst"]) for e in flow.get("spine", [])[-1:]]
+        b_nodes, b_edges = _start_end(flow, lambda s: stage_of.get(s), {n["id"] for n in nodes},
+                                      order=[s for s in st_order if s])
+        return _clean({"level": "stage", "nodes": nodes + b_nodes, "edges": edges + b_edges, "missing": [], **meta})
     for n in flow.get("nodes", []):
         s = steps.get(n["step"], {})
         nodes.append({"id": n["step"], "label": n["step"], "group": n.get("stage"), "hours": n.get("hours"),
+                      "hours_observed": s.get("hours_observed"), "hours_inferred": s.get("hours_inferred"),
                       "share": float(n.get("hours") or 0) / total, "events": n.get("events"),
                       "actors": n.get("actors"), "runs": s.get("runs"), "median_run_s": s.get("median_run_s"),
                       "apps": apps.get(n["step"], [])})
@@ -1056,15 +1121,113 @@ def process_map(job_id: str, level: str = "step", step: str | None = None):
     else:
         order_pairs = list(zip(order, order[1:]))
     edges = [{"source": a, "target": b, "kind": "order"} for a, b in order_pairs]
+    # without a case ID one person's next step can belong to another case: a jump back of more than
+    # nocase.flow.max_back_steps steps in the business order (e.g. from closing one case to opening the next), or
+    # ahead of more than max_ahead_steps (from early work on one case to the end of another), is listed under the
+    # map, not drawn as process flow; a short step back (rework) or a small skip is drawn
+    pos = {s: i for i, s in enumerate(order or [a for a, _ in order_pairs] + [b for _, b in order_pairs[-1:]])}
+    back, ahead = int(settings()["nocase"]["flow"]["max_back_steps"]), int(settings()["nocase"]["flow"]["max_ahead_steps"])
+    jumps = {(e["src"], e["dst"]) for e in flow.get("edges", []) if e.get("kept") and e["src"] in pos and e["dst"] in pos
+             and (pos[e["src"]] - pos[e["dst"]] > back or pos[e["dst"]] - pos[e["src"]] > ahead)}
+    case_edges = _case_edges(flow)
+    if case_edges:                     # real transitions inside cases (even a partial case column) replace sessions
+        kept_edges = _readable_edges(case_edges)
+        jumps = set()
+    else:
+        kept_edges = _readable_edges([e for e in flow.get("edges", []) if e.get("kept") and (e["src"], e["dst"]) not in jumps])
     edges += [{"source": e["src"], "target": e["dst"], "kind": "observed", "count": e.get("count"),
-               "episodes": e.get("episodes"), "status": e.get("status")}
-              for e in flow.get("edges", []) if e.get("kept")]
+               "episodes": e.get("episodes"), "status": e.get("status"), "weak": bool(e.get("weak"))}
+              for e in kept_edges]
+    drawn = {(e["src"], e["dst"]) for e in kept_edges}
+    seen_ids = {n["id"] for n in nodes if not n.get("missing")}
+    linked = {e["source"] for e in edges if e["kind"] == "observed"} | {e["target"] for e in edges if e["kind"] == "observed"}
+    seq = order if len(order) > 1 else [a for a, _ in order_pairs] + [b for _, b in order_pairs[-1:]]
+    b_nodes, b_edges = _start_end(flow, lambda s: s, seen_ids, seen_ids - linked, order=seq)
+    nodes += b_nodes
+    edges += b_edges
     others = [{"source": e["src"], "target": e["dst"], "count": e.get("count"), "episodes": e.get("episodes"),
-               "why": "below the thresholds"} for e in flow.get("edges", []) if not e.get("kept")]
+               "why": "one person's next step in a work session: the map shows the transitions inside cases"
+               if case_edges else "below the thresholds" if not e.get("kept") else
+               "probably moving on to another case: it jumps several steps in the business order"
+               if (e["src"], e["dst"]) in jumps else "not drawn: a stronger arrow covers these steps"}
+              for e in flow.get("edges", []) if (e["src"], e["dst"]) not in drawn]
     mx = m.get("matrix_step_app") or {}
     meta["matrix"] = {"rows": mx.get("rows", []), "columns": mx.get("columns", []), "cells": mx.get("cells", [])}
+    meta["flow_basis"] = "cases" if case_edges else "sessions"
+    meta["observed_cases"] = flow.get("observed_cases")
     return _clean({"level": "step", "nodes": nodes, "edges": edges, "missing": [x["step"] for x in missing],
                    "other_transitions": others, **meta})
+
+
+START, END = "\u25b6 Start", "\u25a0 End"
+
+
+def _case_edges(flow: dict) -> list[dict]:
+    """Transitions seen inside cases, when the file has case IDs on enough cases (nocase.flow.case_min_cases):
+    those with at least case_edge_share of the cases, as drawn arrows."""
+    c = settings()["nocase"]["flow"]
+    if int(flow.get("observed_cases") or 0) < int(c["case_min_cases"]):
+        return []
+    return [{**e, "kept": True, "episodes": e.get("cases")} for e in flow.get("observed") or []
+            if float(e.get("share_of_cases") or 0) >= float(c["case_edge_share"])]
+
+
+def _readable_edges(kept: list[dict]) -> list[dict]:
+    """The arrows a map can show without turning into spaghetti: the nocase.flow.max_edges most frequent kept
+    transitions, plus for a step that none of them touches its own strongest transition (so no step loses its
+    link). The others stay listed under the map with their counts; nothing is dropped from the numbers."""
+    most = int(settings()["nocase"]["flow"]["max_edges"])
+    ranked = sorted(kept, key=lambda e: (-int(e.get("count") or 0), e["src"], e["dst"]))
+    out = {(e["src"], e["dst"]): e for e in ranked[:most]}
+    touched = {s for k in out for s in k}
+    for e in ranked:
+        for s in (e["src"], e["dst"]):
+            if s not in touched:
+                out.setdefault((e["src"], e["dst"]), e)
+                touched |= {e["src"], e["dst"]}
+    return sorted(out.values(), key=lambda e: (-int(e.get("count") or 0), e["src"], e["dst"]))
+
+
+def _start_end(flow: dict, to_node, on_map: set, alone: set | None = None,
+               order: list[str] | None = None) -> tuple[list[dict], list[dict]]:
+    """Start and End boxes for a no-case map. With an approved business order (`order`, the map's nodes in that
+    order): Start leads to its first node and End follows its last one - without a case ID the first and last step
+    of a work session are not the start and end of the process (a session picks up work in the middle, and
+    hand-overs between people are not seen). Without one: where work sessions begin and finish, the most common
+    first / last steps until nocase.flow.start_end_coverage of the sessions (at most start_end_max each side)."""
+    c = settings()["nocase"]["flow"]
+    cover, most = float(c.get("start_end_coverage", 0.8)), int(c.get("start_end_max", 4))
+    nodes, edges = [], []
+    seq = [n for n in dict.fromkeys(order or []) if n in on_map]
+    if len(seq) > 1:
+        for key, box, n in (("starts", START, seq[0]), ("ends", END, seq[-1])):
+            k = sum(int(x["sessions"]) for x in flow.get(key) or [] if to_node(x["step"]) == n)
+            nodes.append({"id": box, "label": box, "boundary": True, "hours": None, "events": k, "apps": []})
+            edges.append({"source": box, "target": n, "kind": "observed", "count": k, "boundary": True} if box == START
+                         else {"source": n, "target": box, "kind": "observed", "count": k, "boundary": True})
+        return nodes, edges
+    for key, box, start in (("starts", START, True), ("ends", END, False)):
+        agg: dict[str, int] = {}
+        for x in flow.get(key) or []:
+            n = to_node(x["step"])
+            if n in on_map:
+                agg[n] = agg.get(n, 0) + int(x["sessions"])
+        total = sum(agg.values())
+        if not total:
+            continue
+        got = 0
+        picked = []
+        for n, k in sorted(agg.items(), key=lambda kv: (-kv[1], kv[0])):
+            if len(picked) >= most or (picked and got / total >= cover):
+                break
+            picked.append((n, k))
+            got += k
+        # a step with no transition to another step is reached only from Start / leads only to End: keep that arrow
+        picked += [(n, k) for n, k in agg.items() if n in (alone or set()) and n not in {p for p, _ in picked}]
+        nodes.append({"id": box, "label": box, "boundary": True, "hours": None, "events": total, "apps": []})
+        edges += [{"source": box, "target": n, "kind": "observed", "count": k, "boundary": True} if start else
+                  {"source": n, "target": box, "kind": "observed", "count": k, "boundary": True} for n, k in picked]
+    return nodes, edges
 
 
 def _case_apps(folder: Path) -> dict[str, list[dict]]:
@@ -1251,13 +1414,58 @@ def _stage_payload(job: dict, folder: Path, step: str, budget: str) -> dict:
         raise HTTPException(400, str(exc))
 
 
+class AIEditBody(BaseModel):
+    kind: str                     # readout | stage
+    step: str | None = None
+    budget: str = "compact"
+    json_: dict | None = Field(default=None, alias="json")
+    by: str = ""
+
+
+def _edit_original(job: dict, folder: Path, body: "AIEditBody") -> tuple[str, dict]:
+    from app.api import ai_edits, readout as ro, stage_explain as sx
+    if body.kind == "readout":
+        _readout_ready(job, folder)
+        return ai_edits.key("readout"), ro.evidence(folder, job, apply_edits=False)["context"]
+    if body.kind == "stage" and body.step:
+        _stage_payload(job, folder, body.step, body.budget)          # same checks as the request itself
+        return (ai_edits.key("stage", body.step, body.budget),
+                sx.payload(folder, job, body.step, body.budget, apply_edits=False))
+    raise HTTPException(422, "Only the readout and step explanation requests can be edited.")
+
+
+@app.post("/api/jobs/{job_id}/ai/edit")
+def ai_edit(job_id: str, body: AIEditBody):
+    """Save (or with "json": null undo) the reviewer's edit of an AI request's JSON. The edited request is masked,
+    guarded and must be approved like any other; it is dropped when the data change."""
+    from app.api import ai_edits
+    job = _job(job_id)
+    folder = _folder(job_id)
+    k, original = _edit_original(job, folder, body)
+    edited = body.json_
+    if edited is not None:
+        if body.kind == "readout" and not (isinstance(edited.get("evidence_catalog"), list) and all(
+                isinstance(e, dict) and e.get("id") for e in edited["evidence_catalog"])):
+            raise HTTPException(422, "Keep the evidence_catalog list: every entry needs its id (E01, E02 ...).")
+    return ai_edits.save(folder, k, original, edited, body.by.strip())
+
+
+@app.get("/api/jobs/{job_id}/ai/edit")
+def ai_edit_info(job_id: str, kind: str, step: str | None = None, budget: str = "compact"):
+    from app.api import ai_edits
+    job = _job(job_id)
+    folder = _folder(job_id)
+    k, original = _edit_original(job, folder, AIEditBody(kind=kind, step=step, budget=budget))
+    return ai_edits.info(folder, k, original)
+
+
 @app.get("/api/jobs/{job_id}/stage-ai")
 def get_stage_ai(job_id: str, step: str, budget: str = "compact"):
     from app.api import ai_summary, stage_explain as sx
     job = _job(job_id)
     folder = _folder(job_id)
     p = _stage_payload(job, folder, step, budget)
-    return _clean({"step": step, "budget": budget, "payload": p, "fingerprint": aip.fingerprint(sx.messages(p)),
+    return _clean({"step": step, "budget": budget, "payload": p, "fingerprint": aip.sent_fingerprint(sx.messages(p)),
                    "approx_input_tokens": ai_summary.estimate_tokens(p), "saved": sx.load(folder).get(step),
                    "ai": _ai_status()})
 
@@ -1284,17 +1492,743 @@ def stage_ai_generate(job_id: str, body: StageAIBody):
         raise HTTPException(400, "Prepare and approve the explanation request for this step first.")
     p = _stage_payload(job, folder, body.step, body.budget)
     msgs = sx.messages(p)
-    if aip.fingerprint(msgs) not in (approved[sx.TASK].get("fingerprints") or []):
+    if aip.sent_fingerprint(msgs) not in (approved[sx.TASK].get("fingerprints") or []):
         raise HTTPException(400, "The approved request is for another step or profile, or the data changed. "
                                  "Prepare and approve this one.")
     gw = aip.ApprovedGateway(_gw_class(job), approved, folder)
-    answer = gw.ask(sx.TASK, msgs, lambda d: sx.check(d, p), retry=lambda text, errs: sx.retry_messages(p, text, errs))
+    answer = gw.ask(sx.TASK, msgs, sx.checker(p), retry=lambda text, errs: sx.retry_messages(p, text, errs))
     if not answer.ok:
         why = str(answer.reason)
         if answer.notes:
             why += " | AI answer problems: " + " / ".join(answer.notes)
+        if answer.text:
+            (folder / "stage_last_answer.txt").write_text(answer.text, encoding="utf-8")
+            why += " | The AI's last answer is saved in the analysis folder as stage_last_answer.txt."
         raise HTTPException(400, f"No explanation: {why}")
-    return _clean(sx.save(folder, body.step, answer.data, answer, aip.fingerprint(msgs), body.budget))
+    return _clean(sx.save(folder, body.step, answer.data, answer, aip.sent_fingerprint(msgs), body.budget))
+
+
+# --------------------------------------------------------------------------- steps found in the data
+def _doc_steps(process: str | None) -> list[dict]:
+    """The steps to match discovered groups against: the approved ones, else the ones proposed from documents.
+    Steps that were themselves made from the groups found in the data are not documentation: then the documented
+    steps known when they were applied (or a newer proposal from the documents) are used, so the AI is never
+    told to fit the data into a first draft of itself."""
+    if not process:
+        return []
+    pack = packs.load_pack(process) or {}
+    prop = packs.pack_dir(process) / "pack.proposed.yaml"
+    proposed = (lib._read_yaml(prop, {}) or {}) if prop.exists() else {}
+    if isinstance(pack.get("found_in_data"), dict):
+        if any(st.get("steps") for st in proposed.get("stages") or []):
+            pack = proposed
+        else:
+            return list(pack["found_in_data"].get("documented_steps") or [])
+    elif not any(st.get("steps") for st in pack.get("stages") or []) and proposed:
+        pack = proposed
+    return [{"stage": st.get("name"), "step": sp["name"], "description": sp.get("description", "")}
+            for st in pack.get("stages") or [] for sp in st.get("steps") or [] if sp.get("name")]
+
+
+def _discovery(job: dict, fresh: bool = False) -> dict:
+    from app.nocase.engine import discover as disc
+    if mode_of(job) != "nocase":
+        raise HTTPException(400, "Finding steps in the data is for files without a case ID.")
+    folder = _folder(job["job_id"])
+    if not (folder / "nc_events_clean.parquet").exists():
+        raise HTTPException(400, "Import and convert the file first.")
+    steps = _doc_steps(job.get("process"))
+    cur = None if fresh else disc.load(folder)
+    if cur is None or cur.get("steps_used") != [s["step"] for s in steps]:
+        cur = disc.run(folder, steps)
+    return cur
+
+
+@app.get("/api/jobs/{job_id}/discover")
+def discover_get(job_id: str, fresh: bool = False):
+    from app.api import discover_ai as dai
+    job = _job(job_id)
+    d = _discovery(job, fresh)
+    steps = _doc_steps(job.get("process"))
+    parts = dai.payloads(d, (packs.display_name(job["process"]) if job.get("process") else ""), steps, _scope_note(job),
+                         _doc_text(job.get("process")))
+    ai = _current_ai(job_id, parts)
+    msgs = dai.messages(parts[0])
+    return _clean({**d, "ai": ai, "documented_steps": steps, "requests": len(parts),
+                   "payload_preview": parts[0], "approx_input_tokens": len(json.dumps(msgs)) // 4,
+                   "has_labels": any(g.get("export_labels") for g in d.get("groups") or [])})
+
+
+def _current_ai(job_id: str, parts: list[dict]) -> dict:
+    """The AI's answer to the requests as they are now; an answer to an earlier request (other groups, documents
+    or steps) is not used as if it were current."""
+    from app.api import discover_ai as dai
+    ai = dai.load(_folder(job_id))
+    if ai and set(ai.get("fingerprints") or []) != {aip.sent_fingerprint(dai.messages(p)) for p in parts}:
+        return {}
+    return ai
+
+
+def _discover_parts(job):
+    from app.api import discover_ai as dai
+    d = _discovery(job)
+    return d, dai.payloads(d, (packs.display_name(job["process"]) if job.get("process") else ""), _doc_steps(job.get("process")),
+                           _scope_note(job), _doc_text(job.get("process")))
+
+
+def _doc_text(process: str | None) -> str:
+    """The process documents' text for the AI, masked (names, e-mails, IDs, long numbers) and cut to
+    nocase.discover.doc_chars. File names are not sent (they can carry a client or person name)."""
+    if not process:
+        return ""
+    from app.core.definition_ai import extract_text
+    from app.nocase.ai.pack_from_docs import DOC_TYPES
+    from app.nocase.payloads import scrub_text
+    folder = packs.pack_dir(process) / "docs"
+    docs = sorted(f for f in folder.glob("*") if f.suffix.lower() in DOC_TYPES) if folder.exists() else []
+    if not docs:
+        return ""
+    text = "\n\n".join(f"# Document {i}\n" + extract_text(d.name, d.read_bytes()) for i, d in enumerate(docs, 1))
+    return scrub_text(text)[0][:int(settings()["nocase"]["discover"]["doc_chars"])]
+
+
+def _scope_note(job: dict) -> str:
+    """How the rows were scoped on Import data, for the AI: the row filters (column names and kept values only)."""
+    f = (_read(_folder(job["job_id"]), "nc_scope.json") or {}).get("filters") or {}
+    keep = "; ".join(f"{k} in {', '.join(map(str, v))}" for k, v in (f.get("keep_rows_where") or {}).items())
+    drop = "; ".join(f"{k} in {', '.join(map(str, v))}" for k, v in (f.get("drop_rows_where") or {}).items())
+    if not keep and not drop:
+        return "All rows of the file (no filter)."
+    return ("Rows were filtered by the user before the analysis" + (f": kept only rows where {keep}" if keep else "")
+            + (f"; left out rows where {drop}" if drop else "") + ".")
+
+
+@app.post("/api/jobs/{job_id}/discover/prepare")
+def discover_prepare(job_id: str):
+    from app.api import discover_ai as dai
+    job = _job(job_id)
+    folder = _folder(job_id)
+    _, parts = _discover_parts(job)
+    gw = aip.PreviewGateway(_gw_class(job))
+    for p in parts:
+        gw.ask(dai.TASK, dai.messages(p), lambda d, p=p: dai.check(d, p))
+    aip.save_packages(folder, gw.packages, "discover")
+    return _clean({"prepared": len(gw.packages), "blocked": gw.blocked})
+
+
+@app.post("/api/jobs/{job_id}/discover/generate")
+def discover_generate(job_id: str):
+    from app.api import discover_ai as dai
+    job = _job(job_id)
+    folder = _folder(job_id)
+    approved = aip.approved_tasks(folder, "discover")
+    if dai.TASK not in approved:
+        raise HTTPException(400, "Prepare and approve the request(s) first.")
+    _, parts = _discover_parts(job)
+    gw = aip.ApprovedGateway(_gw_class(job), approved, folder)
+    done = []
+    for p in parts:
+        msgs = dai.messages(p)
+        if aip.sent_fingerprint(msgs) not in (approved[dai.TASK].get("fingerprints") or []):
+            raise HTTPException(400, "The data or the documented steps changed since the approval. Prepare and approve again.")
+        a = gw.ask(dai.TASK, msgs, lambda d, p=p: dai.check(d, p), retry=lambda text, errs, p=p: dai.retry_messages(p, text, errs))
+        if not a.ok:
+            raise HTTPException(400, f"No answer for part {p['part']}: {a.reason}"
+                                     + (" | " + " / ".join(a.notes) if a.notes else ""))
+        done.append((a.data, a, aip.sent_fingerprint(msgs)))
+    return _clean(dai.save(folder, done))
+
+
+class DiscoverRow(BaseModel):
+    group: str
+    step: str | None = None
+    stage: str | None = None
+    description: str | None = None
+    other: bool = False
+
+
+class DiscoverApply(BaseModel):
+    rows: list[DiscoverRow]
+    by: str
+    stage_order: list[str] = []
+
+
+@app.post("/api/jobs/{job_id}/discover/apply")
+def discover_apply(job_id: str, body: DiscoverApply):
+    """Make the reviewed groups the process's stages and steps, and link every screen of each group to its step
+    (confirmed screen links: counted as labelled hours, reused for the next file of the process)."""
+    from app.nocase import library as nlib
+    job = _job(job_id)
+    if not body.by.strip():
+        raise HTTPException(400, "Enter your name to approve.")
+    proc = job.get("process")
+    if not proc:
+        raise HTTPException(400, "Choose the process on Business context first.")
+    from app.api import discover_ai as dai
+    from app.core.case_steps import match
+    documented = _doc_steps(proc)
+    d = _discovery(job)
+    by_id = {g["id"]: g for g in d.get("groups") or []}
+    stages: dict[str, list[str]] = {}
+    desc: dict[str, str] = {}
+    prec: dict[str, list[tuple[float, float]]] = {}
+    links = {}
+    for r in body.rows:
+        g = by_id.get(r.group)
+        if not g:
+            continue
+        step = (r.step or "").strip() or None
+        stage = (r.stage or "").strip() or "Process"
+        if r.other or not step:
+            step, stage = None, None
+        else:
+            if step not in stages.setdefault(stage, []):
+                stages[stage].append(step)
+            if (r.description or "").strip() and step not in desc:
+                desc[step] = r.description.strip()
+            if g.get("precedence") is not None:
+                prec.setdefault(step, []).append((float(g["precedence"]), float(g.get("hours") or 0) + 1e-9))
+        for u in g["units"]:
+            links[nlib.screen_key(u["app"], u["screen"], u["action"])] = {"step": step, "stage": stage, "group": r.group}
+    if not stages:
+        raise HTTPException(400, "Give at least one group a step.")
+    # business order of the steps: the documented order (names matched), else the AI's step order, else which
+    # group people usually do first in a session (a hint only); stages: as given, else by their earliest step
+    names = [x for v in stages.values() for x in v]
+    doc = [s["step"] for s in documented]
+    m = match(names, doc) if doc else {}
+    pos = {a: doc.index(x) / max(1, len(doc)) for a, (x, verdict) in m.items() if verdict in ("same", "similar")}
+    _, parts_now = _discover_parts(job)
+    ai_order = [x for x in (_current_ai(job_id, parts_now).get("step_order") or []) if x in names]
+    for i, x in enumerate(ai_order):
+        pos.setdefault(x, i / max(1, len(ai_order)))
+    for x in names:
+        if x not in pos and prec.get(x):
+            pos[x] = sum(p * w for p, w in prec[x]) / sum(w for _, w in prec[x])
+    key = {x: pos.get(x, 1.0) for x in names}
+    for s in stages:
+        stages[s].sort(key=lambda x: (key[x], names.index(x)))
+    given = [s for s in body.stage_order if s in stages]
+    rest = sorted((s for s in stages if s not in given), key=lambda s: (min(key[x] for x in stages[s]), s))
+    order = given + rest
+    seen = set()
+    for s in order:
+        dup = [x for x in stages[s] if x in seen]
+        if dup:
+            raise HTTPException(400, f"Step {dup[0]!r} is in two stages; give it one stage.")
+        seen |= set(stages[s])
+    approve_pack(proc, Reviewer(by=body.by, stages=[{"name": s, "steps": [{"name": x, "description": desc.get(x, "")}
+                                                                        for x in stages[s]]} for s in order]))
+    pack_file = packs.pack_dir(proc) / "pack.yaml"
+    saved = lib._read_yaml(pack_file, {}) or {}
+    saved["found_in_data"] = {"documented_steps": documented, "by": body.by.strip(), "at": _now()}
+    lib._atomic(pack_file, yaml.safe_dump(saved, sort_keys=False, allow_unicode=True))
+    n = nlib.save_screen_map(proc, links, body.by.strip())
+    basis = ("your documents" if doc and pos and any(m.get(x, ("", "none"))[1] in ("same", "similar") for x in names)
+             else "the AI's order" if ai_order else "when each step's work usually happens in the data - a hint only")
+    return _clean({"stages": order, "steps": sum(len(v) for v in stages.values()), "screen_links": n, "order_basis": basis})
+
+
+# --------------------------------------------------------------------------- build the process from the data
+_CAT_CACHE: dict[str, tuple] = {}
+
+
+import threading as _threading
+
+_HEAVY = _threading.RLock()
+
+
+def _job_lock(job_id: str, what: str):
+    """One heavy computation at a time in the whole app (the Studio analysis, the Process Map's work patterns and
+    their hours): on a 2.5M-row file each takes 3-4 GB, so two at once can run a 16 GB PC out of memory. A request
+    that waits then finds the result cached. Re-entrant: a computation may call another one."""
+    return _HEAVY
+
+
+_SIGS: dict[str, tuple[int, str]] = {}
+
+
+def _clean_signature(folder: Path) -> str:
+    """A content signature of the clean events' columns the Process Map uses. The no-case run re-writes the file
+    (adding the step of each event) with the same events: its time stamp changes, these columns do not, so the
+    work patterns (a minute on a large file) are not rebuilt after every run. Kept per file version."""
+    import duckdb
+    src = folder / "nc_events_clean.parquet"
+    if not src.exists():
+        return "-"
+    mt = src.stat().st_mtime_ns
+    got = _SIGS.get(str(src))
+    if got and got[0] == mt:
+        return got[1]
+    con = duckdb.connect()
+    have = [r[0] for r in con.execute(f"DESCRIBE SELECT * FROM read_parquet('{src.as_posix()}')").fetchall()]
+    cols = [c for c in ("eid", "ts", "ts_end", "actor", "app", "screen_clean", "action_clean", "active_s", "unit_id",
+                        "is_generic", "sess", "l1", "l2", "l3") if c in have]
+    row = con.execute(f"SELECT COUNT(*), bit_xor(hash({', '.join(cols)})) FROM read_parquet('{src.as_posix()}')").fetchone()
+    sig = f"{row[0]}:{row[1]}:{','.join(cols)}"
+    _SIGS[str(src)] = (mt, sig)
+    return sig
+
+
+def _cat_state(job: dict, fresh: bool = False):
+    with _job_lock(job["job_id"], "catalogue"):
+        return _cat_state_locked(job, fresh)
+
+
+def _cat_state_locked(job: dict, fresh: bool = False):
+    """(events with patterns, catalogue, co-occurrence) of an analysis, cached per process run and documents."""
+    import hashlib
+    import pickle
+    from app.nocase.engine import catalogue as C
+    if mode_of(job) != "nocase":
+        raise HTTPException(400, "Building the process from the data is for files without a case ID.")
+    folder = _folder(job["job_id"])
+    src = folder / "nc_events_clean.parquet"
+    if not src.exists():
+        raise HTTPException(400, "Import and convert the file first.")
+    docs = _doc_text(job.get("process"))
+    # rebuilt when the data, the documents, the no-case settings or the code that masks and builds it change
+    import app.core.screens as _S
+    import app.nocase.engine.discover as _D
+    import app.nocase.payloads as _P
+    code = ":".join(str(Path(m.__file__).stat().st_mtime_ns) for m in (C, _D, _S, _P))
+    conf = json.dumps({k: settings().get(k) for k in ("nocase", "level4", "screens")}, sort_keys=True, default=str)
+    key = f"{_clean_signature(folder)}:{hashlib.sha256((conf + code).encode()).hexdigest()[:16]}"
+    path = folder / "nc_catalogue.pkl"
+    # only the business words of the context count (settings nocase.function_words / context_ignore_words): the
+    # same process written in other words, or with numbers added, gives the same patterns
+    ignore = {str(w).lower() for k in ("function_words", "context_ignore_words") for w in settings()["nocase"].get(k) or []}
+    words = set(re.findall(r"[A-Za-z][A-Za-z'&-]{2,}", docs.lower())) - ignore
+
+    def doc_key(cand) -> str:
+        # the documents change the patterns only through the rare screen words they un-hide: editing the business
+        # context text does not rebuild the catalogue (a minute on a large file) unless one of those words changes
+        return hashlib.sha256(" ".join(sorted(words & set(cand))).encode()).hexdigest()[:16]
+    if not fresh and path.exists():
+        try:
+            saved = pickle.loads(path.read_bytes())
+            if len(saved) == 4:
+                k, dk, cand, state = saved
+                if k == key and dk == doc_key(cand):
+                    return state
+        except Exception:  # noqa: BLE001 - a broken cache is rebuilt
+            pass
+    from app.nocase.engine import discover as D
+    info: dict = {}
+    ev, cat, co = C.build(folder, words, info)
+    import duckdb
+    have = {r[0] for r in duckdb.connect().execute(
+        f"DESCRIBE SELECT * FROM read_parquet('{src.as_posix()}')").fetchall()}
+    full = pd.read_parquet(src, columns=[c for c in ("ts", "ts_end", "actor", "app", "active_s", "l1", "l2", "l3")
+                                          if c in have])                      # only what the overview needs (memory)
+    full["sec"] = D._seconds(full)
+    state = (ev[["eid", "actor", "app", "ts", "sess", "sec", "is_generic", "unit_id", "pat"]], cat, co, D.overview(full))
+    cand = info.get("rare_candidates") or []
+    path.write_bytes(pickle.dumps((key, doc_key(cand), cand, state)))
+    return state
+
+
+def _cat_codebook(ai: dict) -> dict | None:
+    return ai.get("codebook") or (ai.get("design") or {}).get("codebook")
+
+
+def _cat_known(ai: dict, codebook: dict | None) -> dict[str, dict]:
+    """The AI's (and the reviewer's) step per pattern that still fits the current codebook."""
+    from app.nocase.engine.catalogue import steps_of
+    if not codebook:
+        return {}
+    acts = {s["step"]: {a for a, _w in s["acts"]} for s in steps_of(codebook)}
+    out = {}
+    for i, src in enumerate(((ai.get("design") or {}).get("patterns") or {}, (ai.get("classify") or {}).get("patterns") or {},
+                             ai.get("overrides") or {})):
+        for pid, r in src.items():
+            conf = "reviewed" if i == 2 else r.get("confidence")          # a reviewer's choice is never re-listed
+            if r.get("other_work"):
+                out[pid] = {"other_work": True, "confidence": conf}
+            elif r.get("step") in acts:
+                out[pid] = {"step": r["step"], "activity": r.get("activity") if r.get("activity") in acts[r["step"]] else None,
+                            "confidence": conf}
+    return out
+
+
+def _cat_parts(job: dict, fresh: bool = False):
+    from app.api import catalogue_ai as A
+    ev, cat, co, overview = _cat_state(job, fresh)
+    design = A.design_payload(cat, co, overview, _scope_note(job), _doc_text(job.get("process")),
+                              packs.display_name(job["process"]) if job.get("process") else "")
+    return ev, cat, co, design
+
+
+def _measured_hours(job: dict, ev):
+    """The catalogue's events with the hours the analysis (measures) will count, so the preview shows the same
+    hours as the map after the run. The grouping itself keeps the catalogue's own time weights."""
+    from app.nocase.clean import CLEAN_FILE
+    from app.nocase.engine.measures import event_seconds
+    folder = _folder(job["job_id"])
+    if "eid" not in ev.columns or not (folder / CLEAN_FILE).exists():
+        return ev
+    try:
+        import duckdb
+        from app.core.db import sql_literal as lit
+        path = lit((folder / CLEAN_FILE).as_posix())
+        have = {r[0] for r in duckdb.connect().execute(f"DESCRIBE SELECT * FROM read_parquet({path})").fetchall()}
+        want = [c for c in ("eid", "ts", "ts_end", "actor", "active_s") if c in have]
+        m = duckdb.connect().execute(f"SELECT {', '.join(want)} FROM read_parquet({path})").df()
+        for c in ("ts_end", "active_s"):
+            if c not in m.columns:
+                m[c] = None
+        m = m.sort_values(["actor", "ts", "eid"], na_position="last", kind="stable").reset_index(drop=True)
+        sec, _basis = event_seconds(folder, m)
+        by_eid = dict(zip(m["eid"], sec))
+        return ev.assign(sec=ev["eid"].map(by_eid).fillna(0.0).astype(float))
+    except Exception:  # noqa: BLE001 - the preview keeps the catalogue's own hours rather than failing
+        return ev
+
+
+
+def _cat_labels(job: dict) -> tuple[list[str], list[str]]:
+    """The file's own Level 3 and Level 2 labels (no-case clean events), most used first."""
+    import duckdb
+    from app.core.db import sql_literal as lit
+    path = _folder(job["job_id"]) / "nc_events_clean.parquet"
+    if not path.exists():
+        return [], []
+    con = duckdb.connect()
+    have = {r[0] for r in con.execute(f"DESCRIBE SELECT * FROM read_parquet({lit(path.as_posix())})").fetchall()}
+    get = lambda c: [r[0] for r in con.execute(                                          # noqa: E731
+        f"SELECT {c} FROM read_parquet({lit(path.as_posix())}) WHERE {c} IS NOT NULL GROUP BY 1 ORDER BY COUNT(*) DESC"
+    ).fetchall()] if c in have else []
+    return get("l3"), get("l2")
+
+
+def _cat_align(job: dict, ai: dict) -> bool:
+    """Designed steps that describe one of the file's own Level 3 labels take that label's name (and stages their
+    Level 2 label), so the run uses every labelled event's own label. Applied to the AI's design (and the
+    patterns it classified) until a reviewer saves the codebook; True when something was renamed."""
+    from app.nocase.engine import catalogue as C
+    design = ai.get("design") or {}
+    if not design.get("codebook") or ai.get("codebook") or design.get("aligned"):
+        return False
+    l3, l2 = _cat_labels(job)
+    ren = C.align_to_labels(design["codebook"], l3, l2)
+    for part in (design.get("patterns") or {}, (ai.get("classify") or {}).get("patterns") or {}, ai.get("overrides") or {}):
+        for r in part.values():
+            if r.get("step") in ren:
+                r["step"] = ren[r["step"]]
+    design["aligned"] = {"renamed": ren, "at": _now()}
+    return True
+
+
+def _cat_evidence(job: dict, ev):
+    """The catalogue's events with the evidence the export gives per event (the preview uses it as the run does):
+    l3 (the file's own step label) and process (the export's own process flag, when the Studio mapped one)."""
+    from app.nocase.engine.catalogue import FLAG_FILE
+    folder = _folder(job["job_id"])
+    try:
+        lab = pd.read_parquet(folder / "nc_events_clean.parquet", columns=["eid", "l3"]).set_index("eid")["l3"]
+        ev = ev.assign(l3=ev["eid"].map(lab))
+    except Exception:  # noqa: BLE001 - no labels: the patterns decide
+        pass
+    if (folder / FLAG_FILE).exists():
+        fl = pd.read_parquet(folder / FLAG_FILE).set_index("eid")["process"]
+        ev = ev.assign(process=ev["eid"].map(fl))
+    return ev
+
+@app.get("/api/jobs/{job_id}/catalogue")
+def catalogue_get(job_id: str, fresh: bool = False):
+    """The work catalogue, the AI's design (and the reviewed codebook), the classification and a preview of what
+    applying would give: hours per step, how each hour was decided, the patterns to review. Kept in
+    nc_catalogue_view.json (with the design request built from it) until the data, the design, the flag, the
+    documents, the settings or the code change, so the Process Map opens at once after a reload or a page change
+    (a large file takes a minute to recompute)."""
+    return _catalogue_cached(job_id, fresh)["view"]
+
+
+def _design_request(cat, design: dict) -> dict:
+    from app.api import catalogue_ai as A
+    return {"patterns": len(design["patterns"]),
+            "share_of_hours": round(float(cat.loc[cat["pid"].isin({p["id"] for p in design["patterns"]}), "share"].sum()), 4),
+            "more_actions": sum(len(v["actions"]) for v in design.get("work_vocabulary") or []),
+            "approx_tokens": A._tokens(A.messages(A.DESIGN, design))}
+
+
+def _view_key(job: dict, with_documents: bool = True) -> str:
+    """What the Process Map's view depends on. The hours preview does not depend on the documents' text (only the
+    design request does): with_documents=False is the key of the hours, True the key of the design request."""
+    import hashlib
+    import app.api.catalogue_ai as _A
+    import app.nocase.engine.catalogue as _C
+    folder = _folder(job["job_id"])
+    parts = [_clean_signature(folder)]
+    parts += [str((folder / n).stat().st_mtime_ns) if (folder / n).exists() else "-" for n in
+              ("nc_catalogue.pkl", "nc_catalogue_ai.json", "nc_process_flag.parquet", "nc_scope.json")]
+    parts += [str(Path(m.__file__).stat().st_mtime_ns) for m in (_A, _C)] + [str(Path(__file__).stat().st_mtime_ns)]
+    parts += [str(job.get("process") or ""), json.dumps(settings().get("nocase"), sort_keys=True, default=str)]
+    if with_documents:
+        parts.append(_doc_text(job.get("process")))
+    return hashlib.sha256("|".join(parts).encode()).hexdigest()
+
+
+def _catalogue_cached(job_id: str, fresh: bool = False) -> dict:
+    """{"view": the catalogue page's data, "design": the design request body, "classify": the classification
+    requests} from nc_catalogue_view.json, or computed (one heavy computation at a time) and saved. Editing the
+    business context text only rebuilds the design request (seconds), not the hours (a minute on a large file)."""
+    view = _folder(job_id) / "nc_catalogue_view.json"
+
+    def load():
+        if fresh or not view.exists():
+            return None
+        try:
+            return json.loads(view.read_text(encoding="utf-8"))
+        except ValueError:
+            return None
+
+    def current(d):
+        job = _job(job_id)
+        return bool(d) and d.get("key") == _view_key(job, False) and d.get("key_design") == _view_key(job, True) \
+            and "design" in d
+    d = load()
+    if current(d):
+        return d
+    with _job_lock(job_id, "catalogue_view"):
+        d = load()                                       # computed by a request that held the lock before this one
+        if current(d):
+            return d
+        job = _job(job_id)
+        if d and d.get("key") == _view_key(job, False) and "design" in d:
+            _ev, cat, _co, design = _cat_parts(job)         # only the documents changed: the design request
+            d["view"]["design_request"] = _design_request(cat, design)
+            d.update(design=design, key_design=_view_key(job, True))
+        else:
+            out, design, parts = _catalogue_view(job_id, fresh)
+            # the view may have saved an aligned design (nc_catalogue_ai.json): stored under the key as it is now
+            job = _job(job_id)
+            d = {"key": _view_key(job, False), "key_design": _view_key(job, True), "view": out, "design": design,
+                 "classify": parts}
+        view.write_text(json.dumps(d, ensure_ascii=False, default=str), encoding="utf-8")
+        return d
+
+
+def _cat_classify_parts(job: dict) -> list[dict]:
+    """The classification requests (batches of patterns) for the current codebook, from the cache when nothing
+    changed (the codebook is in nc_catalogue_ai.json, part of the key)."""
+    return _catalogue_cached(job["job_id"]).get("classify") or []
+
+
+def _cat_design(job: dict) -> dict:
+    """The design request body (what is sent to the AI), from the cache when nothing changed."""
+    return _catalogue_cached(job["job_id"])["design"]
+
+
+def _catalogue_view(job_id: str, fresh: bool = False):
+    from app.api import catalogue_ai as A
+    from app.nocase.engine import catalogue as C
+    job = _job(job_id)
+    ev, cat, co, design = _cat_parts(job, fresh)
+    ev = _cat_evidence(job, _measured_hours(job, ev))
+    ai = A.load(_folder(job_id))
+    if _cat_align(job, ai):
+        A.save(_folder(job_id), ai)
+    cb = _cat_codebook(ai)
+    parts = []
+    out = {"patterns": int(len(cat)), "hours": round(float(ev["sec"].sum()) / 3600, 2),
+           "vague_share": round(float(ev.loc[ev["is_generic"], "sec"].sum() / (ev["sec"].sum() or 1)), 4),
+           "design_request": _design_request(cat, design),
+           "design": {k: v for k, v in (ai.get("design") or {}).items() if k != "patterns"} or None,
+           "codebook": cb, "codebook_by": ai.get("codebook_by"),
+           "classify": {k: v for k, v in (ai.get("classify") or {}).items() if k != "patterns"} or None,
+           "top": [{"id": r.pid, "app": r.app, "screen": r.screen, "action": r.action, "hours": round(float(r.hours), 3),
+                    "people": int(r.people)} for r in cat.head(int(settings()["nocase"]["catalogue"]["review_rows"])).itertuples()]}
+    if cb:
+        known = _cat_known(ai, cb)
+        parts = A.classify_payloads(cat, co, cb, set(known))
+        out["classify_request"] = {"requests": len(parts), "patterns": sum(len(p["patterns"]) for p in parts),
+                                   "approx_tokens": max([A._tokens(A.messages(A.CLASSIFY, p)) for p in parts] or [0])}
+        res = C.local_assign(cat, co, cb, known)
+        out["preview"] = C.summary(ev, cat, res, cb)
+    return _clean(out), design, (parts if cb else [])
+
+
+@app.post("/api/jobs/{job_id}/catalogue/design/prepare")
+def catalogue_design_prepare(job_id: str):
+    from app.api import catalogue_ai as A
+    job = _job(job_id)
+    design = _cat_design(job)
+    gw = aip.PreviewGateway(_gw_class(job))
+    gw.ask(A.DESIGN, A.messages(A.DESIGN, design), lambda d: A.check_design(d, design))
+    aip.save_packages(_folder(job_id), gw.packages, "catalogue_design")
+    return _clean({"prepared": len(gw.packages), "blocked": gw.blocked})
+
+
+@app.post("/api/jobs/{job_id}/catalogue/design/generate")
+def catalogue_design_generate(job_id: str):
+    from app.api import catalogue_ai as A
+    job = _job(job_id)
+    folder = _folder(job_id)
+    approved = aip.approved_tasks(folder, "catalogue_design")
+    if A.DESIGN not in approved:
+        raise HTTPException(400, "Prepare and approve the design request first.")
+    design = _cat_design(job)
+    msgs = A.messages(A.DESIGN, design)
+    if aip.sent_fingerprint(msgs) not in (approved[A.DESIGN].get("fingerprints") or []):
+        raise HTTPException(400, "The data or the documents changed since the approval. Prepare and approve again.")
+    gw = aip.ApprovedGateway(_gw_class(job), approved, folder)
+    a = gw.ask(A.DESIGN, msgs, lambda d: A.check_design(d, design),
+               retry=lambda text, errs: A.retry_messages(A.DESIGN, design, text, errs))
+    if not a.ok:
+        raise HTTPException(400, f"No design: {a.reason}" + (" | " + " / ".join(a.notes) if a.notes else ""))
+    ai = A.load(folder)
+    ai.update({"design": {"codebook": a.data["codebook"], "patterns": {r["id"]: r for r in a.data["patterns"]},
+                          "provider": a.provider, "model": a.model, "at": A.now(), "fingerprint": aip.sent_fingerprint(msgs)},
+               "codebook": None, "codebook_by": None, "classify": None})
+    _cat_align(job, ai)
+    A.save(folder, ai)
+    return _clean({"stages": len(a.data["codebook"]["stages"]),
+                   "steps": sum(len(s["steps"]) for s in a.data["codebook"]["stages"])})
+
+
+class CodebookBody(BaseModel):
+    codebook: dict
+    by: str
+
+
+@app.put("/api/jobs/{job_id}/catalogue/codebook")
+def catalogue_codebook(job_id: str, body: CodebookBody):
+    """The reviewer's edited design (stages, steps, activities): used by the classification and the apply."""
+    from app.api import catalogue_ai as A
+    if not body.by.strip():
+        raise HTTPException(400, "Enter your name.")
+    errs = A.check_codebook(body.codebook)
+    if errs:
+        raise HTTPException(400, "; ".join(errs[:5]))
+    folder = _folder(job_id)
+    ai = A.load(folder)
+    ai.update({"codebook": body.codebook, "codebook_by": body.by.strip(), "codebook_at": A.now()})
+    A.save(folder, ai)
+    return {"ok": True}
+
+
+@app.post("/api/jobs/{job_id}/catalogue/classify/prepare")
+def catalogue_classify_prepare(job_id: str):
+    from app.api import catalogue_ai as A
+    job = _job(job_id)
+    ai = A.load(_folder(job_id))
+    cb = _cat_codebook(ai)
+    if not cb:
+        raise HTTPException(400, "Design the process first.")
+    parts = _cat_classify_parts(job)
+    gw = aip.PreviewGateway(_gw_class(job))
+    for p in parts:
+        gw.ask(A.CLASSIFY, A.messages(A.CLASSIFY, p), lambda d, p=p: A.check_classify(d, p))
+    aip.save_packages(_folder(job_id), gw.packages, "catalogue_classify")
+    return _clean({"prepared": len(gw.packages), "blocked": gw.blocked})
+
+
+@app.post("/api/jobs/{job_id}/catalogue/classify/generate")
+def catalogue_classify_generate(job_id: str):
+    """Sends every approved batch; a batch that fails is reported and the others are kept."""
+    from app.api import catalogue_ai as A
+    job = _job(job_id)
+    folder = _folder(job_id)
+    approved = aip.approved_tasks(folder, "catalogue_classify")
+    if A.CLASSIFY not in approved:
+        raise HTTPException(400, "Prepare and approve the classification requests first.")
+    ai = A.load(folder)
+    cb = _cat_codebook(ai)
+    if not cb:
+        raise HTTPException(400, "Design the process first.")
+    parts = _cat_classify_parts(job)
+    gw = aip.ApprovedGateway(_gw_class(job), approved, folder)
+    got = dict((ai.get("classify") or {}).get("patterns") or {})
+    failed = []
+    for p in parts:
+        msgs = A.messages(A.CLASSIFY, p)
+        if aip.sent_fingerprint(msgs) not in (approved[A.CLASSIFY].get("fingerprints") or []):
+            failed.append(f"part {p['part']}: changed since the approval (prepare and approve again)")
+            continue
+        a = gw.ask(A.CLASSIFY, msgs, lambda d, p=p: A.check_classify(d, p),
+                   retry=lambda text, errs, p=p: A.retry_messages(A.CLASSIFY, p, text, errs))
+        if a.ok:
+            got.update({r["id"]: r for r in a.data["patterns"]})
+        else:
+            failed.append(f"part {p['part']}: {a.reason}")
+    ai["classify"] = {"patterns": got, "at": A.now(), "failed": failed}
+    A.save(folder, ai)
+    if not got:
+        raise HTTPException(400, "No answer: " + " | ".join(failed[:3]))
+    return _clean({"patterns": len(got), "failed": failed})
+
+
+class CatalogueApply(BaseModel):
+    by: str
+    overrides: dict[str, dict] = {}
+
+
+@app.post("/api/jobs/{job_id}/catalogue/apply")
+def catalogue_apply(job_id: str, body: CatalogueApply):
+    """The reviewed design becomes the approved stages and steps (with definitions and Level 4 activities), and
+    every screen of every work pattern is linked to its step and activity (confirmed screen links)."""
+    with _HEAVY:
+        return _catalogue_apply(job_id, body)
+
+
+def _catalogue_apply(job_id: str, body: CatalogueApply):
+    from app.api import catalogue_ai as A
+    from app.nocase import library as nlib
+    from app.nocase.engine import catalogue as C
+    job = _job(job_id)
+    if not body.by.strip():
+        raise HTTPException(400, "Enter your name to approve.")
+    proc = job.get("process")
+    if not proc:
+        raise HTTPException(400, "Choose the process on Business context first.")
+    folder = _folder(job_id)
+    ai = A.load(folder)
+    cb = _cat_codebook(ai)
+    if not cb:
+        raise HTTPException(400, "Design the process first.")
+    ai["overrides"] = {**(ai.get("overrides") or {}), **{k: {"step": v.get("step"), "other_work": bool(v.get("other"))}
+                                                          for k, v in body.overrides.items()}}
+    A.save(folder, ai)
+    ev, cat, co, _ov = _cat_state(job)
+    ev = _cat_evidence(job, ev)
+    res = C.local_assign(cat, co, cb, _cat_known(ai, cb))
+    documented = _doc_steps(proc)
+    stage_of = {s["step"]: s["stage"] for s in C.steps_of(cb)}
+    units = pd.read_parquet(folder / "nc_units.parquet", columns=["unit_id", "app", "screen_clean", "action_clean"])
+    units = units.set_index("unit_id")
+    pid_of = dict(zip(cat.index, cat["pid"]))
+    links = {}
+    for (pat, uid) in ev.dropna(subset=["pat"]).groupby(["pat", "unit_id"]).size().index:
+        r = res.get(pid_of.get(pat)) or {}
+        if uid not in units.index or not r:
+            continue
+        u = units.loc[uid]
+        step = r.get("step")
+        if step == C.OTHER:
+            links[nlib.screen_key(u["app"], u["screen_clean"], u["action_clean"])] = {"step": None, "stage": None,
+                                                                                      "group": pid_of.get(pat)}
+        elif step:
+            links[nlib.screen_key(u["app"], u["screen_clean"], u["action_clean"])] = {
+                "step": step, "stage": stage_of.get(step), "activity": r.get("activity"), "group": pid_of.get(pat)}
+    stages = [{"name": st["name"], "description": st.get("definition") or "",
+               "steps": [{"name": sp["name"], "description": sp.get("definition") or ""} for sp in st["steps"]]}
+              for st in cb["stages"]]
+    approve_pack(proc, Reviewer(by=body.by, stages=stages))
+    pack_file = packs.pack_dir(proc) / "pack.yaml"
+    saved = lib._read_yaml(pack_file, {}) or {}
+    acts = {sp["name"]: [{"name": a["name"], "description": a.get("definition") or ""} for a in sp.get("activities") or []]
+            for st in cb["stages"] for sp in st["steps"]}
+    for st in saved.get("stages") or []:
+        for sp in st.get("steps") or []:
+            if acts.get(sp["name"]):
+                sp["activities"] = acts[sp["name"]]
+    saved["found_in_data"] = {"documented_steps": documented, "by": body.by.strip(), "at": _now(), "method": "catalogue"}
+    lib._atomic(pack_file, yaml.safe_dump(saved, sort_keys=False, allow_unicode=True))
+    n = nlib.save_screen_map(proc, links, body.by.strip())
+    prev = C.summary(ev, cat, res, cb)
+    return _clean({"stages": len(stages), "steps": sum(len(s["steps"]) for s in stages), "screen_links": n,
+                   "not_linked_share": prev["not_linked_share"]})
 
 
 # --------------------------------------------------------------------------- review steps & questions
@@ -1879,9 +2813,36 @@ def get_readout(job_id: str):
     ready = context_done(job) and (folder / ("nc_facts.json" if mode_of(job) == "nocase" else "facts.json")).exists()
     ev = ro.evidence(folder, job) if ready else None
     saved = ro.load(folder)
-    current = aip.fingerprint(ro.messages(folder, job)) if ready else None
-    return _clean({"ready": ready, "evidence": ev, "readout": saved,
+    current = aip.sent_fingerprint(ro.messages(folder, job)) if ready else None
+    split = None
+    if ready:
+        from app.api import process_scope as ps
+        path = folder / ("nc_events_clean.parquet" if mode_of(job) == "nocase" else "events.parquet")
+        import duckdb
+        from app.core.db import sql_literal as lit
+        cols = {r[0] for r in duckdb.connect().execute(
+            f"DESCRIBE SELECT * FROM read_parquet({lit(path.as_posix())})").fetchall()} if path.exists() else set()
+        sp = ps.split_sql(folder, job, cols)
+        split = {"available": sp["available"], "basis": sp.get("basis"), "reason": sp.get("reason")}
+    return _clean({"ready": ready, "evidence": ev, "readout": saved, "scope": job.get("readout_scope") or "all",
+                   "split": split,
                    "stale": bool(saved and current and saved.get("fingerprint") != current), "ai": _ai_status()})
+
+
+class ReadoutScope(BaseModel):
+    scope: str                     # all | process
+
+
+@app.post("/api/jobs/{job_id}/readout/scope")
+def readout_scope(job_id: str, body: ReadoutScope):
+    """Which events the readout's evidence comes from: all events, or process work only (app/api/process_scope.py).
+    Changing it changes the evidence, so a readout written before shows as 'evidence changed'."""
+    if body.scope not in ("all", "process"):
+        raise HTTPException(400, "Scope must be 'all' or 'process'.")
+    job = _job(job_id)
+    job["readout_scope"] = body.scope
+    jobs.save_job(job)
+    return {"scope": body.scope}
 
 
 @app.post("/api/jobs/{job_id}/readout/prepare")
@@ -1909,7 +2870,7 @@ def readout_generate(job_id: str):
     ev = ro.evidence(folder, job)
     msgs = ro.messages(folder, job)
     gw = aip.ApprovedGateway(_gw_class(job), approved, folder)
-    answer = gw.ask(ro.TASK, msgs, lambda d: ro.check(d, ev), retry=lambda text, errs: ro.retry_messages(ev, text, errs))
+    answer = gw.ask(ro.TASK, msgs, ro.checker(ev), retry=lambda text, errs: ro.retry_messages(ev, text, errs))
     if not answer.ok:
         why = str(answer.reason)
         if "per minute" in why or "tokens per" in why or "429" in why or "rate" in why.lower():
@@ -1917,8 +2878,22 @@ def readout_generate(job_id: str):
                     "again (the approval stays valid).")
         if answer.notes:
             why += " | AI answer problems: " + " / ".join(answer.notes)
+        if answer.text:                        # kept locally for checking what the model wrote (never sent)
+            (folder / "readout_last_answer.txt").write_text(answer.text, encoding="utf-8")
+            why += " | The AI's last answer is saved in the analysis folder as readout_last_answer.txt."
         raise HTTPException(400, f"No readout: {why}")
-    return _clean(ro.save(folder, answer.data, answer, aip.fingerprint(msgs)))
+    return _clean(ro.save(folder, answer.data, answer, aip.sent_fingerprint(msgs)))
+
+
+def _readout_content(job_id: str, job: dict, folder: Path, saved: dict, name: str) -> dict:
+    """What the readout PDF and HTML show: the saved AI readout, its evidence and the local analysis (every chart,
+    process and non-process apart, the Level 3 steps and the approved process map)."""
+    from app.api import readout as ro, studio
+    try:
+        analysis = studio.build(job_id)
+    except HTTPException:
+        analysis = {}
+    return rx.content(saved, ro.evidence(folder, job), analysis, job, name)
 
 
 @app.get("/api/jobs/{job_id}/readout.pdf")
@@ -1930,7 +2905,7 @@ def readout_pdf(job_id: str):
     if not saved:
         raise HTTPException(404, "No readout yet.")
     name = packs.display_name(job["process"]) if job.get("process") else (job.get("source_name") or "Process")
-    data = pdf_mod.readout_pdf(saved, ro.evidence(folder, job), job, name)
+    data = rx.pdf(_readout_content(job_id, job, folder, saved, name))
     return Response(data, media_type="application/pdf",
                     headers={"Content-Disposition": f'attachment; filename="ai_readout_{job_id}.pdf"'})
 
@@ -1960,7 +2935,7 @@ def get_ai_map(job_id: str, scope: str | None = None, budget: str = "compact"):
             payload = ai_map.summary(folder, job, scope, budget)
         except ValueError as exc:
             raise HTTPException(400, str(exc))
-        out.update({"payload": payload, "fingerprint": aip.fingerprint(ai_map.messages(payload)),
+        out.update({"payload": payload, "fingerprint": aip.sent_fingerprint(ai_map.messages(payload)),
                     "approx_input_tokens": ai_summary.estimate_tokens(payload)})
     return _clean(out)
 
@@ -1994,7 +2969,7 @@ def ai_map_generate(job_id: str, body: MapAIBody):
         raise HTTPException(400, "Prepare and approve this exact summary first (scope and profile must match).")
     payload = ai_map.summary(folder, job, scope, body.budget)
     msgs = ai_map.messages(payload)
-    if aip.fingerprint(msgs) not in (approved[ai_map.TASK].get("fingerprints") or []):
+    if aip.sent_fingerprint(msgs) not in (approved[ai_map.TASK].get("fingerprints") or []):
         raise HTTPException(400, "The approved summary is for another scope or profile, or the data changed. "
                                  "Prepare and approve this one.")
     gw = aip.ApprovedGateway(_gw_class(job), approved, folder)
@@ -2004,7 +2979,7 @@ def ai_map_generate(job_id: str, body: MapAIBody):
         if answer.notes:
             why += " | AI answer problems: " + " / ".join(answer.notes)
         raise HTTPException(400, f"No conceptual map: {why}")
-    return _clean(ai_map.save(folder, answer.data, answer, aip.fingerprint(msgs), scope, body.budget))
+    return _clean(ai_map.save(folder, answer.data, answer, aip.sent_fingerprint(msgs), scope, body.budget))
 
 
 # --------------------------------------------------------------------------- case ID: quality and analysis
@@ -2167,7 +3142,7 @@ def readout_html(job_id: str):
     saved = ro.load(folder)
     if not saved:
         raise HTTPException(404, "No readout yet.")
-    return _attach(pdf_mod.readout_html(saved, ro.evidence(folder, job), job, _process_name(job)),
+    return _attach(rx.html_page(_readout_content(job_id, job, folder, saved, _process_name(job))),
                    f"ai_readout_{job_id}.html", "text/html; charset=utf-8")
 
 
@@ -2207,11 +3182,11 @@ def analysis_html(job_id: str):
 
 
 @app.get("/api/jobs/{job_id}/insights.html")
-def insights_html(job_id: str, min_active_days: int = 5):
+def insights_html(job_id: str, min_active_days: int = 5, scope: str = "all"):
     """People, applications, time and data quality (the Insights page's data) as one HTML file."""
     from app.api.exports import data_html
     job = _job(job_id)
-    d = insights(job_id, min_active_days)
+    d = insights(job_id, min_active_days, scope)
     sections = [(k.replace("_", " ").capitalize(), v) for k, v in d.items() if v not in (None, {}, [])]
     return _attach(data_html(f"{_process_name(job)} · insights", "INSIGHTS",
                              f"Source: {job.get('source_name', '')} · people shown as P01, P02… (never names)",
@@ -2232,6 +3207,31 @@ def case_results_html(job_id: str):
                              sections), f"results_{job_id}.html", "text/html; charset=utf-8")
 
 
+# --------------------------------------------------------------------------- Studio (the v2.13 screens, /studio)
+from app.api.studio import router as _studio_router  # noqa: E402  (additive: its own /api/studio routes)
+
+app.include_router(_studio_router)
+STUDIO_DIST = Path(__file__).resolve().parents[2] / "web_studio" / "dist"
+
+
+# the page itself is never kept by the browser (every update is picked up at the next reload); its scripts have
+# a content hash in their name, so they can be kept
+NO_CACHE = {"Cache-Control": "no-cache, no-store, must-revalidate", "Pragma": "no-cache", "Expires": "0"}
+
+
+@app.get("/studio", include_in_schema=False)
+@app.get("/studio/{path:path}", include_in_schema=False)
+def studio_spa(path: str = ""):
+    index = STUDIO_DIST / "index.html"
+    if not index.exists():
+        return HTMLResponse("<h3>The Studio screens are not built yet.</h3><p>Run <code>cd web_studio && npm install "
+                            "&& npm run build</code>.</p>")
+    target = (STUDIO_DIST / path).resolve()
+    if path and target.is_file() and STUDIO_DIST.resolve() in target.parents:
+        return FileResponse(target)
+    return FileResponse(index, headers=NO_CACHE)
+
+
 # --------------------------------------------------------------------------- the web page
 if WEB_DIST.exists():
     app.mount("/assets", StaticFiles(directory=WEB_DIST / "assets"), name="assets")
@@ -2241,11 +3241,15 @@ if WEB_DIST.exists():
 def spa(path: str):
     if path.startswith("api/"):
         return JSONResponse({"detail": "Not found"}, status_code=404)
+    target = WEB_DIST / path
+    if path and target.is_file():
+        return FileResponse(target)
+    # the Studio (the v2.13 screens) is the app's main page; the earlier multi-page UI stays at /classic
+    if bool((settings().get("studio") or {}).get("main_page", True)) and not path.startswith("classic") \
+            and (STUDIO_DIST / "index.html").exists():
+        return FileResponse(STUDIO_DIST / "index.html", headers=NO_CACHE)
     index = WEB_DIST / "index.html"
     if not index.exists():
         return HTMLResponse("<h3>The web UI is not built yet.</h3><p>Run <code>cd web && npm install && npm run "
                             "build</code>, or use <code>npm run dev</code> on port 5173.</p>")
-    target = WEB_DIST / path
-    if path and target.is_file():
-        return FileResponse(target)
-    return FileResponse(index)
+    return FileResponse(index, headers=NO_CACHE)
